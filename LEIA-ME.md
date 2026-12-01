@@ -88,6 +88,24 @@ Com essa linha vazia a licença fica desligada e o bot abre sem pedir login.
 
 A lista se atualiza sozinha a cada 15 segundos.
 
+## Atualização do bot (versões)
+
+O servidor também distribui as versões novas do bot, para você não precisar mandar o arquivo para cada cliente.
+
+**Uma vez só, na VPS:** libere upload grande no nginx. Edite `/etc/nginx/sites-available/licenca.verificauto.tech` e, dentro de cada bloco `server { ... }`, acrescente a linha:
+
+```
+    client_max_body_size 600m;
+```
+
+Depois: `sudo nginx -t && sudo systemctl reload nginx`. Sem isso, o envio do `.exe` pelo painel falha (o nginx só aceita 1 MB por padrão).
+
+**Para publicar uma versão:** no painel, clique em **Versão do app**, escolha o `.exe`, informe o número (ex.: `2.2.0`, sempre maior que o atual) e, se quiser, as notas e a opção "obrigatória".
+
+**O que o cliente vê:** ao abrir o bot (ou em até 10 minutos, se ele já estiver aberto) aparece o aviso de nova versão. Se ele clicar em "Atualizar agora", o bot baixa, confere o arquivo e se substitui. Se clicar em "Agora não", o aviso fica no topo da tela. Versão obrigatória não deixa executar até atualizar.
+
+O número da versão do próprio bot fica em `APP_VERSION`, no `BOT_SKATE.py`. Lembre de aumentar esse número antes de compilar cada versão nova.
+
 ## Backup
 
-Todos os dados ficam no arquivo `licencas.db`, na pasta do servidor. Copie esse arquivo de tempos em tempos.
+Todos os dados ficam no arquivo `licencas.db` e os executáveis publicados na pasta `releases/`, ambos na pasta do servidor. Copie esse arquivo de tempos em tempos.

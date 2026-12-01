@@ -26,8 +26,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
 DB_PATH = os.environ.get("LICENCA_DB") or str(Path(__file__).resolve().parent / "licencas.db")
@@ -39,6 +39,8 @@ HEARTBEAT_S = 120          # de quanto em quanto tempo o bot deve dar sinal de v
 MAX_FALHAS = 5             # tentativas de senha erradas antes de bloquear
 BLOQUEIO_S = 5 * 60        # tempo de bloqueio após MAX_FALHAS
 ADMIN_SESSAO_S = 8 * 3600
+RELEASES_DIR = Path(os.environ.get("LICENCA_RELEASES") or (Path(__file__).resolve().parent / "releases"))
+RELEASES_DIR.mkdir(parents=True, exist_ok=True)
 FUSO_BR = timezone(timedelta(hours=-3))
 
 app = FastAPI(title="Licença STAKE BOT", docs_url=None, redoc_url=None, openapi_url=None)
@@ -77,6 +79,17 @@ def _init_db() -> None:
             user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             hwid       TEXT NOT NULL,
             expires_at REAL NOT NULL
+            );
+        CREATE TABLE IF NOT EXISTS releases (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            version    TEXT NOT NULL,
+            filename   TEXT NOT NULL,      -- nome no disco (em releases/)
+            orig_name  TEXT NOT NULL,      -- nome original para o download
+            sha256     TEXT NOT NULL,
+            size       INTEGER NOT NULL,
+            mandatory  INTEGER NOT NULL DEFAULT 0,
+            notes      TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
         );
         """)
         # Migração: guarda a última tentativa de login vinda de OUTRA máquina
@@ -96,6 +109,34 @@ def _hash_senha(senha: str, salt: bytes) -> bytes:
 
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _versao_tupla(v: str) -> tuple:
+    try:
+        return tuple(int(x) for x in str(v).strip().split("."))
+    except Exception:
+        return (0,)
+
+
+def _versao_valida(v: str) -> bool:
+    import re
+    return bool(re.fullmatch(r"\d+(\.\d+){0,3}", str(v or "").strip()))
+
+
+def _release_atual():
+    with _db() as con:
+        return con.execute("SELECT * FROM releases ORDER BY id DESC LIMIT 1").fetchone()
+
+
+def _update_para(versao_cliente: str) -> dict | None:
+    """Info de atualização se houver release mais novo que a versão do cliente."""
+    r = _release_atual()
+    if not r:
+        return None
+    if _versao_tupla(r["version"]) <= _versao_tupla(versao_cliente or "0"):
+        return None
+    return {"version": r["version"], "mandatory": bool(r["mandatory"]), "notes": r["notes"],
+            "size": r["size"], "sha256": r["sha256"], "url": "/api/download"}
 
 
 def _hoje() -> date:
@@ -205,7 +246,8 @@ def api_login(dados: LoginIn, request: Request):
         con.execute("UPDATE users SET hwid = COALESCE(hwid, ?), last_login = ?, last_seen = ?, last_ip = ? WHERE id = ?",
                     (hwid, _agora_txt(), time.time(), ip, u["id"]))
     return {"ok": True, "token": token, "expires_in": TOKEN_TTL, "heartbeat_every": HEARTBEAT_S,
-            "username": u["username"], "valid_until": u["valid_until"] or None}
+            "username": u["username"], "valid_until": u["valid_until"] or None,
+            "update": _update_para(dados.version)}
 
 
 @app.post("/api/heartbeat")
@@ -241,6 +283,32 @@ def api_logout(dados: TokenIn):
 @app.get("/api/ping")
 def api_ping():
     return {"ok": True}
+
+
+@app.get("/api/version")
+def api_version(current: str = ""):
+    r = _release_atual()
+    if not r:
+        return {"ok": True, "version": None}
+    return {"ok": True, "version": r["version"], "mandatory": bool(r["mandatory"]),
+            "notes": r["notes"], "size": r["size"], "sha256": r["sha256"], "url": "/api/download",
+            "update": _update_para(current)}
+
+
+@app.post("/api/download")
+def api_download(dados: TokenIn):
+    with _db() as con:
+        s = con.execute("SELECT u.banned, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id "
+                        "WHERE s.token_hash = ?", (_hash_token(dados.token),)).fetchone()
+    if not s or s["expires_at"] < time.time() or s["banned"]:
+        return _erro(401, "sessao_invalida", "Faça login para baixar a atualização.")
+    r = _release_atual()
+    if not r:
+        return _erro(404, "sem_release", "Nenhuma versão publicada.")
+    caminho = RELEASES_DIR / r["filename"]
+    if not caminho.is_file():
+        return _erro(404, "arquivo_sumiu", "O arquivo da versão não está no servidor.")
+    return FileResponse(str(caminho), filename=r["orig_name"], media_type="application/octet-stream")
 
 
 # ───────────────────────── painel admin ─────────────────────────
@@ -427,6 +495,8 @@ label{display:block;color:var(--txt2);font-size:12px;font-weight:600;margin:14px
 .login{max-width:400px;margin:11vh auto 0;background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--borda2);border-radius:20px;padding:34px 32px;box-shadow:0 30px 80px rgba(0,0,0,.5)}
 .login .logo{height:40px;margin:0 auto 22px}.login h1{margin:0 0 5px;font-size:23px;text-align:center}.login p{color:var(--txt2);margin:0 0 22px;text-align:center}
 .aviso{background:#4a1f28;border:1px solid var(--verm);border-radius:10px;padding:10px 13px;margin-bottom:16px;color:#ffced2}
+.check{display:flex;align-items:center;gap:10px;margin-top:16px;color:var(--txt);cursor:pointer;font-size:14px}.check input{width:18px;height:18px;accent-color:var(--azul)}
+.prog{height:8px;background:var(--bg2);border:1px solid var(--borda);border-radius:999px;overflow:hidden;margin-top:14px;display:none}.prog>i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--azulc),var(--azul2));transition:width .15s}
 @media(max-width:1020px){.stats{grid-template-columns:repeat(2,1fr)}th:nth-child(4),td:nth-child(4){display:none}}
 @media(max-width:680px){.stats{grid-template-columns:1fr}th:nth-child(5),td:nth-child(5){display:none}}
 """
@@ -490,6 +560,20 @@ h('div',{style:'display:flex;gap:10px'},h('button',{class:'btn',onclick:fecharMo
 if(hw.value.trim()!==(u.hwid||''))await api('/admin/api/acao',{acao:'definir_hwid',uid:u.id,hwid:hw.value.trim()});
 if(n.value.trim()!==(u.note||''))await api('/admin/api/acao',{acao:'nota',uid:u.id,nota:n.value});if(s.value){await api('/admin/api/acao',{acao:'senha',uid:u.id,senha:s.value});toast('Nova senha: '+s.value)}
 toast('Alterações salvas.');fecharModal();carregar()}catch(e){toast(e.message,true)}}},'Salvar'))))}
+async function modalVersao(){let at=null;try{at=await fetch('/api/version',{credentials:'same-origin'}).then(r=>r.json())}catch(e){}
+const info=at&&at.version?h('p',{},'Versão publicada agora: ',h('b',{},at.version),at.mandatory?' (obrigatória)':'',at.size?' · '+Math.round(at.size/1048576)+' MB':''):h('p',{},'Nenhuma versão publicada ainda. Os bots não recebem aviso de atualização até você publicar a primeira.');
+const file=h('input',{type:'file',class:'campo',accept:'.exe,.zip'}),v=h('input',{class:'campo',placeholder:'ex.: 2.2.0'}),nt=h('input',{class:'campo',placeholder:'o que mudou nesta versão (opcional)',maxlength:500}),mand=h('input',{type:'checkbox'});
+const barra=h('div',{class:'prog'},h('i',{})),bt=h('button',{class:'btn pri'},'Publicar versão');
+function enviar(){const f=file.files[0];if(!f)return toast('Escolha o arquivo .exe.',true);if(!/^\d+(\.\d+){0,3}$/.test(v.value.trim()))return toast('Versão no formato 2.2.0',true);
+const fd=new FormData();fd.append('file',f);fd.append('version',v.value.trim());fd.append('notes',nt.value);fd.append('mandatory',mand.checked?'1':'0');
+bt.disabled=true;bt.textContent='Enviando...';barra.style.display='block';const x=new XMLHttpRequest();x.open('POST','/admin/api/release');x.setRequestHeader('X-CSRF',CSRF);
+x.upload.onprogress=e=>{if(e.lengthComputable)barra.firstChild.style.width=(e.loaded/e.total*100)+'%'};
+x.onload=()=>{bt.disabled=false;bt.textContent='Publicar versão';let d={};try{d=JSON.parse(x.responseText)}catch(e){}if(x.status<300&&d.ok!==false){toast(d.mensagem||'Publicado.');fecharModal();carregar()}else{barra.style.display='none';toast(d.mensagem||'Falha ao enviar.',true)}};
+x.onerror=()=>{bt.disabled=false;bt.textContent='Publicar versão';barra.style.display='none';toast('Falha de rede no envio.',true)};x.send(fd)}
+bt.addEventListener('click',enviar);
+abrirModal(h('h2',{},'Versão do aplicativo'),info,h('label',{},'Arquivo do bot (.exe)'),file,h('label',{},'Número da versão'),v,h('label',{},'Notas da versão'),nt,
+h('label',{class:'check'},mand,'Atualização obrigatória (o bot não deixa usar a versão antiga)'),barra,h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),bt))}
+$('#versao').addEventListener('click',modalVersao);
 $('#busca').addEventListener('input',e=>{BUSCA=e.target.value;desenhar()});$('#nova').addEventListener('click',modalNova);
 $('#veu').addEventListener('mousedown',e=>{if(e.target.id==='veu')fecharModal()});document.addEventListener('keydown',e=>{if(e.key==='Escape')fecharModal()});
 carregar();setInterval(()=>{if(!$('#veu').classList.contains('on'))carregar(true)},15000);
@@ -529,6 +613,7 @@ def admin_home(request: Request, msg: str = ""):
           f"<button class='btn'>Sair</button></form></div>"
           f"<div class='wrap'><div class='stats' id='stats'></div>"
           f"<div class='barra'><input class='busca' id='busca' placeholder='Buscar por usuário, observação, máquina ou IP...'>"
+          f"<button class='btn' id='versao'>&#9650; Versão do app</button>"
           f"<button class='btn pri' id='nova'>+ Nova licença</button></div>"
           f"<div class='painel'><table><thead><tr><th>Usuário</th><th>Situação</th><th>Validade</th><th>Máquina</th>"
           f"<th>Último acesso</th><th style='text-align:right'>Ações</th></tr></thead><tbody id='linhas'>"
@@ -582,6 +667,51 @@ async def admin_api_acao(request: Request):
         return {"ok": True, "mensagem": _executar_acao(dados)}
     except (ValueError, TypeError) as e:
         return _erro(400, "dados_invalidos", str(e) or "Dados inválidos.")
+
+
+@app.post("/admin/api/release")
+async def admin_api_release(request: Request, version: str = Form(...),
+                            mandatory: str = Form("0"), notes: str = Form(""),
+                            file: UploadFile = File(...)):
+    csrf = _admin_sessao(request)
+    if not csrf or not hmac.compare_digest(request.headers.get("x-csrf", ""), csrf):
+        return _erro(401, "nao_autorizado", "Sessão expirada.")
+    version = version.strip()
+    if not _versao_valida(version):
+        return _erro(400, "versao_invalida", "Versão no formato 2.1.0")
+    if _release_atual() and _versao_tupla(version) <= _versao_tupla(_release_atual()["version"]):
+        return _erro(400, "versao_antiga", "A versão precisa ser MAIOR que a atual publicada.")
+    import os as _os
+    orig = _os.path.basename((file.filename or "StakeBot.exe").replace("\\", "/"))[:120] or "StakeBot.exe"
+    ext = _os.path.splitext(orig)[1].lower() or ".exe"
+    if ext not in (".exe", ".zip"):
+        return _erro(400, "formato", "Envie um arquivo .exe (ou .zip).")
+    filename = "stakebot-" + version + ext
+    destino = RELEASES_DIR / filename
+    sha, tam = hashlib.sha256(), 0
+    try:
+        with open(destino, "wb") as out:
+            while True:
+                chunk = await file.read(1 << 20)
+                if not chunk:
+                    break
+                tam += len(chunk)
+                if tam > 600 * (1 << 20):
+                    out.close(); destino.unlink(missing_ok=True)
+                    return _erro(413, "muito_grande", "Arquivo acima de 600 MB.")
+                sha.update(chunk); out.write(chunk)
+    except Exception as e:
+        destino.unlink(missing_ok=True)
+        return _erro(500, "falha_gravar", f"Falha ao salvar: {e}")
+    if tam == 0:
+        destino.unlink(missing_ok=True)
+        return _erro(400, "vazio", "Arquivo vazio.")
+    with _db() as con:
+        con.execute("INSERT INTO releases (version, filename, orig_name, sha256, size, mandatory, notes, created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (version, filename, orig, sha.hexdigest(), tam, 1 if mandatory in ("1", "true", "on") else 0,
+                     notes.strip()[:500], _agora_txt()))
+    return {"ok": True, "mensagem": f"Versão {version} publicada ({tam // 1048576} MB)."}
 
 
 @app.post("/admin/login")

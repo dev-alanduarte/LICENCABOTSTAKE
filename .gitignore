@@ -6,3 +6,5 @@ venv/
 *.db
 *.db-journal
 .env
+# executaveis publicados pelo painel
+releases/

@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+venv/
+.venv/
+# banco com os usuarios e licencas: nunca vai para o repositorio
+*.db
+*.db-journal
+.env

@@ -79,6 +79,11 @@ def _init_db() -> None:
             expires_at REAL NOT NULL
         );
         """)
+        # Migração: guarda a última tentativa de login vinda de OUTRA máquina
+        cols = {r[1] for r in con.execute("PRAGMA table_info(users)")}
+        for col in ("hwid_try", "hwid_try_at", "hwid_try_ip"):
+            if col not in cols:
+                con.execute(f"ALTER TABLE users ADD COLUMN {col} TEXT")
 
 
 _init_db()
@@ -187,6 +192,8 @@ def api_login(dados: LoginIn, request: Request):
         if _expirada(u["valid_until"]):
             return _erro(403, "expirada", "Sua licença expirou.")
         if u["hwid"] and not hmac.compare_digest(u["hwid"], hwid):
+            con.execute("UPDATE users SET hwid_try = ?, hwid_try_at = ?, hwid_try_ip = ? WHERE id = ?",
+                        (hwid, _agora_txt(), ip, u["id"]))
             return _erro(403, "hwid_diferente",
                          "Esta conta está vinculada a outro computador. Peça ao suporte para liberar a troca.")
         _limpar_falhas(chave)
@@ -301,7 +308,19 @@ def _executar_acao(f: dict) -> str:
                 raise ValueError("Conta não encontrada.")
             derruba = False  # True = encerra a sessão ativa (efeito no próximo sinal de vida do bot)
             if acao == "reset_hwid":
-                con.execute("UPDATE users SET hwid = NULL WHERE id = ?", (uid,)); msg = "Máquina liberada."; derruba = True
+                con.execute("UPDATE users SET hwid = NULL, hwid_try = NULL, hwid_try_at = NULL, hwid_try_ip = NULL WHERE id = ?", (uid,))
+                msg = "Máquina liberada."; derruba = True
+            elif acao == "aceitar_hwid":
+                if not u["hwid_try"]:
+                    raise ValueError("Não há tentativa de outra máquina para aceitar.")
+                con.execute("UPDATE users SET hwid = hwid_try, hwid_try = NULL, hwid_try_at = NULL, hwid_try_ip = NULL WHERE id = ?", (uid,))
+                msg = "Máquina trocada. O cliente já pode entrar pelo computador novo."; derruba = True
+            elif acao == "definir_hwid":
+                novo = str(f.get("hwid", "")).strip()
+                if novo and not (16 <= len(novo) <= 128 and novo.isalnum()):
+                    raise ValueError("ID de máquina inválido (cole o ID completo mostrado no bot).")
+                con.execute("UPDATE users SET hwid = ?, hwid_try = NULL, hwid_try_at = NULL, hwid_try_ip = NULL WHERE id = ?", (novo or None, uid))
+                msg = "ID da máquina atualizado." if novo else "Máquina liberada."; derruba = True
             elif acao == "validade":
                 con.execute("UPDATE users SET valid_until = ? WHERE id = ?", (_data(f.get("data")), uid)); msg = "Validade atualizada."
             elif acao == "renovar":
@@ -408,6 +427,7 @@ corpo.replaceChildren(...lista.map(u=>{const rot={ativo:'Ativa',expirado:'Expira
 let val=h('div',{},'Sem validade');if(u.valid_until){const d=u.dias_restantes;const cor=d<0?'var(--amarelo)':d<=5?'var(--amarelo)':'var(--txt3)';
 val=h('div',{},dataBR(u.valid_until),h('div',{class:'mudo',style:'color:'+cor},d<0?'venceu há '+(-d)+' dia(s)':d===0?'vence hoje':'faltam '+d+' dia(s)'))}
 const maq=u.hwid?h('div',{},h('span',{class:'mono'},u.hwid.slice(0,12)+'…'),h('div',{class:'mudo'},'vinculada')):h('div',{class:'mudo'},'livre — vincula no 1º login');
+if(u.hwid_try)maq.append(h('div',{style:'margin-top:6px;color:var(--amarelo);font-size:12.5px'},'Outra máquina tentou entrar em '+u.hwid_try_at),h('button',{class:'btn mini',style:'margin-top:5px',onclick:()=>confirmar('Trocar a máquina de '+u.username+'?','Em '+u.hwid_try_at+' alguém com a senha certa tentou entrar de outro computador (ID '+u.hwid_try.slice(0,12)+'…'+(u.hwid_try_ip?', IP '+u.hwid_try_ip:'')+'). Se foi o próprio cliente (trocou de PC ou o ID mudou), aceite. O computador antigo deixa de funcionar.','Trocar para essa máquina',()=>acao({acao:'aceitar_hwid',uid:u.id}))},'Trocar para ela'));
 const visto=u.online?h('div',{style:'color:var(--azul2);font-weight:600'},h('span',{class:'pt',style:'background:var(--azul2);margin-right:7px'}),'online'):h('div',{},u.last_seen||'nunca');
 return h('tr',{},h('td',{},h('div',{class:'nome'},u.username),u.note?h('div',{class:'mudo'},u.note):null),
 h('td',{},h('span',{class:'tag '+u.status},h('span',{class:'pt',style:'background:currentColor'}),rot)),h('td',{},val),h('td',{},maq),
@@ -435,11 +455,12 @@ h('div',{class:'rodape'},h('button',{class:'btn',onclick:()=>navigator.clipboard
 function modalRenovar(u){const b=(r,d)=>h('button',{class:'btn',style:'flex:1',onclick:()=>acao({acao:'renovar',uid:u.id,dias:d})},r);
 abrirModal(h('h2',{},'Renovar — '+u.username),h('p',{},u.valid_until?(u.dias_restantes<0?'Venceu em '+dataBR(u.valid_until)+'. Os dias contam a partir de hoje.':'Vale até '+dataBR(u.valid_until)+'. Os dias são somados a essa data.'):'Esta licença não tem validade. Renovar define uma data a partir de hoje.'),
 h('div',{class:'linha'},b('+7 dias',7),b('+30 dias',30),b('+90 dias',90),b('+1 ano',365)),rodape())}
-function modalEditar(u){const v=seletorValidade(u.valid_until),s=h('input',{class:'campo',placeholder:'deixe vazio para não trocar'}),n=h('input',{class:'campo',value:u.note||'',maxlength:200});
+function modalEditar(u){const v=seletorValidade(u.valid_until),s=h('input',{class:'campo',placeholder:'deixe vazio para não trocar'}),n=h('input',{class:'campo',value:u.note||'',maxlength:200}),hw=h('input',{class:'campo mono',value:u.hwid||'',placeholder:'vazio = livre (vincula no próximo login)',maxlength:128});
 abrirModal(h('h2',{},'Editar — '+u.username),h('p',{},'Criada em '+(u.created_at||'—')+(u.last_login?' · último login '+u.last_login:'')),h('label',{},'Validade'),v.no,h('label',{},'Nova senha'),
-h('div',{class:'linha'},s,h('button',{class:'btn',onclick:()=>{s.value=senhaAleatoria()}},'Gerar')),h('label',{},'Observação'),n,
+h('div',{class:'linha'},s,h('button',{class:'btn',onclick:()=>{s.value=senhaAleatoria()}},'Gerar')),h('label',{},'Observação'),n,h('label',{},'ID da máquina (HWID) — cole aqui o ID que o bot do cliente mostra para trocar'),hw,
 h('div',{class:'rodape',style:'justify-content:space-between'},h('button',{class:'btn per',onclick:()=>confirmar('Excluir '+u.username+'?','A conta e o histórico dela são apagados. Não dá para desfazer.','Excluir de vez',()=>acao({acao:'excluir',uid:u.id}),true)},'Excluir conta'),
 h('div',{style:'display:flex;gap:10px'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),h('button',{class:'btn pri',onclick:async()=>{try{if((v.valor()||null)!==(u.valid_until||null))await api('/admin/api/acao',{acao:'validade',uid:u.id,data:v.valor()});
+if(hw.value.trim()!==(u.hwid||''))await api('/admin/api/acao',{acao:'definir_hwid',uid:u.id,hwid:hw.value.trim()});
 if(n.value.trim()!==(u.note||''))await api('/admin/api/acao',{acao:'nota',uid:u.id,nota:n.value});if(s.value){await api('/admin/api/acao',{acao:'senha',uid:u.id,senha:s.value});toast('Nova senha: '+s.value)}
 toast('Alterações salvas.');fecharModal();carregar()}catch(e){toast(e.message,true)}}},'Salvar'))))}
 $('#busca').addEventListener('input',e=>{BUSCA=e.target.value;desenhar()});$('#nova').addEventListener('click',modalNova);
@@ -512,6 +533,8 @@ def admin_api_users(request: Request):
         users.append({
             "id": u["id"], "username": u["username"], "note": u["note"], "status": sit,
             "valid_until": u["valid_until"] or None, "dias_restantes": dias, "hwid": u["hwid"], "online": online,
+            "hwid_try": u["hwid_try"], "hwid_try_ip": u["hwid_try_ip"],
+            "hwid_try_at": (datetime.strptime(u["hwid_try_at"], "%Y-%m-%d %H:%M:%S").strftime("%d/%m %H:%M") if u["hwid_try_at"] else None),
             "last_seen": datetime.fromtimestamp(u["last_seen"], FUSO_BR).strftime("%d/%m/%Y %H:%M") if u["last_seen"] else None,
             "last_ip": u["last_ip"], "created_at": (u["created_at"] or "")[:16], "last_login": (u["last_login"] or "")[:16] or None,
         })

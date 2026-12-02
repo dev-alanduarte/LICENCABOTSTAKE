@@ -704,9 +704,9 @@ async def admin_api_release(request: Request, version: str = Form(...),
                 if not chunk:
                     break
                 tam += len(chunk)
-                if tam > 600 * (1 << 20):
+                if tam > 2048 * (1 << 20):
                     out.close(); destino.unlink(missing_ok=True)
-                    return _erro(413, "muito_grande", "Arquivo acima de 600 MB.")
+                    return _erro(413, "muito_grande", "Arquivo acima de 2 GB.")
                 sha.update(chunk); out.write(chunk)
     except Exception as e:
         destino.unlink(missing_ok=True)

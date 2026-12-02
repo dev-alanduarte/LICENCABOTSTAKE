@@ -497,6 +497,13 @@ label{display:block;color:var(--txt2);font-size:12px;font-weight:600;margin:14px
 .aviso{background:#4a1f28;border:1px solid var(--verm);border-radius:10px;padding:10px 13px;margin-bottom:16px;color:#ffced2}
 .check{display:flex;align-items:center;gap:10px;margin-top:16px;color:var(--txt);cursor:pointer;font-size:14px}.check input{width:18px;height:18px;accent-color:var(--azul)}
 .prog{height:8px;background:var(--bg2);border:1px solid var(--borda);border-radius:999px;overflow:hidden;margin-top:14px;display:none}.prog>i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--azulc),var(--azul2));transition:width .15s}
+.oculto{display:none}
+.drop{display:flex;flex-direction:column;align-items:center;gap:6px;padding:22px 16px;border:1.5px dashed var(--borda2);border-radius:14px;background:var(--bg2);cursor:pointer;transition:.15s;text-align:center;margin-top:2px}
+.drop:hover{border-color:var(--azul2);background:#1b3650}.drop.over{border-color:var(--azul2);background:#1d3e5c}
+.drop.tem{border-style:solid;border-color:var(--azul2);background:rgba(76,155,255,.08)}
+.drop .ic{font-size:24px;line-height:1}.drop .t{font-weight:600;word-break:break-all}.drop .s{color:var(--txt3);font-size:12.5px}
+.progwrap{margin-top:14px;display:none}.progwrap .lbl{display:flex;justify-content:space-between;font-size:12.5px;color:var(--txt2);margin-bottom:6px}
+.prog.on{display:block;margin-top:0}
 .hist{margin:4px 0 2px;max-height:230px;overflow:auto}
 .histr{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--borda);border-radius:11px;margin-bottom:8px;background:var(--bg2)}
 .histr .v{font-weight:700}.histr .meta{color:var(--txt3);font-size:12.5px}.histr .esp2{flex:1}
@@ -567,20 +574,29 @@ async function carregarVersao(silencioso){try{VERS=await api('/admin/api/release
 function pintarVersao(){const b=$('#versao');const a=VERS&&VERS.atual;b.textContent=a?('▲ Versão v'+a.version):('▲ Versão do app');
 b.title=a?('Publicada: v'+a.version+(a.mandatory?' (obrigatória)':'')+' · '+a.size_mb+' MB · '+a.created_at):'Nenhuma versão publicada ainda'}
 function removerVersao(r){confirmar('Remover a versão v'+r.version+'?','Os bots deixam de receber esta versão e o arquivo é apagado do servidor. Não dá para desfazer.','Remover versão',async()=>{try{const d=await api('/admin/api/release/remover',{id:r.id});toast(d.mensagem);await carregarVersao();modalVersao()}catch(e){toast(e.message,true)}},true)}
+function proxVersao(v){const p=(v||'0').split('.').map(x=>parseInt(x)||0);p[p.length-1]++;return p.join('.')}
+function mbFmt(b){return(b/1048576).toFixed(b<10485760?1:0)}
 function modalVersao(){const a=VERS&&VERS.atual;
 const info=a?h('div',{class:'caixa'},'Versão atual publicada:  v'+a.version+(a.mandatory?'  (obrigatória)':'')+'\n'+a.size_mb+' MB  ·  enviada em '+a.created_at+(a.notes?'\n\nNotas: '+a.notes:'')):h('p',{},'Nenhuma versão publicada ainda. Os bots não recebem aviso de atualização até você publicar a primeira.');
-const file=h('input',{type:'file',class:'campo',accept:'.exe,.zip'}),v=h('input',{class:'campo',placeholder:'ex.: 2.2.0'}),nt=h('input',{class:'campo',placeholder:'o que mudou nesta versão (opcional)',maxlength:500}),mand=h('input',{type:'checkbox'});
-const barra=h('div',{class:'prog'},h('i',{})),bt=h('button',{class:'btn pri'},'Publicar versão');
+const file=h('input',{type:'file',class:'oculto',accept:'.exe,.zip'});
+const dIc=h('div',{class:'ic'},'⬆'),dT=h('div',{class:'t'},'Clique ou arraste o arquivo aqui'),dS=h('div',{class:'s'},'.exe do bot (ou .zip)');
+const drop=h('div',{class:'drop'},dIc,dT,dS,file);
+function mostrar(){const f=file.files[0];if(f){drop.classList.add('tem');dIc.textContent='✅';dT.textContent=f.name;dS.textContent=mbFmt(f.size)+' MB — clique para trocar'}else{drop.classList.remove('tem');dIc.textContent='⬆';dT.textContent='Clique ou arraste o arquivo aqui';dS.textContent='.exe do bot (ou .zip)'}}
+drop.addEventListener('click',()=>file.click());file.addEventListener('change',mostrar);
+drop.addEventListener('dragover',e=>{e.preventDefault();drop.classList.add('over')});drop.addEventListener('dragleave',()=>drop.classList.remove('over'));
+drop.addEventListener('drop',e=>{e.preventDefault();drop.classList.remove('over');if(e.dataTransfer.files.length){file.files=e.dataTransfer.files;mostrar()}});
+const v=h('input',{class:'campo',placeholder:a?('maior que v'+a.version+' — ex.: '+proxVersao(a.version)):'ex.: 2.2.0'}),nt=h('input',{class:'campo',placeholder:'o que mudou nesta versão (opcional)',maxlength:500}),mand=h('input',{type:'checkbox'});
+const pbar=h('i',{}),pEst=h('span',{},'Enviando...'),pMb=h('span',{}),prog=h('div',{class:'progwrap'},h('div',{class:'lbl'},pEst,pMb),h('div',{class:'prog on'},pbar)),bt=h('button',{class:'btn pri'},'Publicar versão');
 function enviar(){const f=file.files[0];if(!f)return toast('Escolha o arquivo .exe.',true);if(!/^\d+(\.\d+){0,3}$/.test(v.value.trim()))return toast('Versão no formato 2.2.0',true);
 const fd=new FormData();fd.append('file',f);fd.append('version',v.value.trim());fd.append('notes',nt.value);fd.append('mandatory',mand.checked?'1':'0');
-bt.disabled=true;bt.textContent='Enviando...';barra.style.display='block';const x=new XMLHttpRequest();x.open('POST','/admin/api/release');x.setRequestHeader('X-CSRF',CSRF);
-x.upload.onprogress=e=>{if(e.lengthComputable)barra.firstChild.style.width=(e.loaded/e.total*100)+'%'};
-x.onload=async()=>{bt.disabled=false;bt.textContent='Publicar versão';let d={};try{d=JSON.parse(x.responseText)}catch(e){}if(x.status<300&&d.ok!==false){toast(d.mensagem||'Publicado.');await carregarVersao();modalVersao();carregar()}else{barra.style.display='none';console.error('upload falhou',x.status,x.responseText);var dica=x.status===413?' O arquivo passou do limite do servidor — ajuste client_max_body_size no nginx.':(x.status===0||x.status===502||x.status===504)?' Conexao caiu/tempo esgotado no servidor (arquivo grande). Veja o log do nginx.':' Veja o log do nginx.';toast(d.mensagem||('Falha ao enviar (HTTP '+x.status+').'+dica),true)}};
-x.onerror=()=>{bt.disabled=false;bt.textContent='Publicar versão';barra.style.display='none';toast('Falha de rede no envio.',true)};x.send(fd)}
+bt.disabled=true;bt.textContent='Enviando...';prog.style.display='block';const tot=f.size;const x=new XMLHttpRequest();x.open('POST','/admin/api/release');x.setRequestHeader('X-CSRF',CSRF);
+x.upload.onprogress=e=>{const p=e.lengthComputable&&e.total?e.loaded/e.total:(tot?e.loaded/tot:0);const pc=Math.min(100,Math.round(p*100));pbar.style.width=pc+'%';pEst.textContent=pc>=100?'Processando no servidor...':'Enviando...  '+pc+'%';pMb.textContent=mbFmt(e.loaded)+' / '+mbFmt(tot)+' MB'};
+x.onload=async()=>{bt.disabled=false;bt.textContent='Publicar versão';let d={};try{d=JSON.parse(x.responseText)}catch(e){}if(x.status<300&&d.ok!==false){toast(d.mensagem||'Publicado.');await carregarVersao();modalVersao();carregar()}else{prog.style.display='none';console.error('upload falhou',x.status,x.responseText);var dica=x.status===413?' O arquivo passou do limite do servidor — ajuste client_max_body_size no nginx.':(x.status===0||x.status===502||x.status===504)?' Conexao caiu/tempo esgotado no servidor (arquivo grande). Veja o log do nginx.':' Veja o log do nginx.';toast(d.mensagem||('Falha ao enviar (HTTP '+x.status+').'+dica),true)}};
+x.onerror=()=>{bt.disabled=false;bt.textContent='Publicar versão';prog.style.display='none';toast('Falha de rede no envio.',true)};x.send(fd)}
 bt.addEventListener('click',enviar);
 const lista=(VERS&&VERS.releases&&VERS.releases.length)?h('div',{},h('label',{},'Histórico de versões ('+VERS.releases.length+')'),h('div',{class:'hist'},...VERS.releases.map(r=>h('div',{class:'histr'},h('span',{class:'v'},'v'+r.version),h('span',{class:'meta'},r.size_mb+' MB · '+r.created_at+(r.mandatory?' · obrigatória':'')),h('span',{class:'esp2'}),h('button',{class:'btn mini per',onclick:()=>removerVersao(r)},'Remover'))))):null;
-abrirModal(h('h2',{},'Versão do aplicativo'),info,h('label',{},'Arquivo do bot (.exe)'),file,h('label',{},'Número da versão'),v,h('label',{},'Notas da versão'),nt,
-h('label',{class:'check'},mand,'Atualização obrigatória (o bot não deixa usar a versão antiga)'),barra,lista,h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),bt))}
+abrirModal(h('h2',{},'Versão do aplicativo'),info,h('label',{},'Arquivo do bot'),drop,h('label',{},'Número da versão'),v,h('label',{},'Notas da versão'),nt,
+h('label',{class:'check'},mand,'Atualização obrigatória (o bot não deixa usar a versão antiga)'),prog,lista,h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),bt))}
 $('#versao').addEventListener('click',modalVersao);
 $('#busca').addEventListener('input',e=>{BUSCA=e.target.value;desenhar()});$('#nova').addEventListener('click',modalNova);
 $('#veu').addEventListener('mousedown',e=>{if(e.target.id==='veu')fecharModal()});document.addEventListener('keydown',e=>{if(e.key==='Escape')fecharModal()});

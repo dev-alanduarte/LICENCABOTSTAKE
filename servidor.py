@@ -497,6 +497,9 @@ label{display:block;color:var(--txt2);font-size:12px;font-weight:600;margin:14px
 .aviso{background:#4a1f28;border:1px solid var(--verm);border-radius:10px;padding:10px 13px;margin-bottom:16px;color:#ffced2}
 .check{display:flex;align-items:center;gap:10px;margin-top:16px;color:var(--txt);cursor:pointer;font-size:14px}.check input{width:18px;height:18px;accent-color:var(--azul)}
 .prog{height:8px;background:var(--bg2);border:1px solid var(--borda);border-radius:999px;overflow:hidden;margin-top:14px;display:none}.prog>i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--azulc),var(--azul2));transition:width .15s}
+.hist{margin:4px 0 2px;max-height:230px;overflow:auto}
+.histr{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--borda);border-radius:11px;margin-bottom:8px;background:var(--bg2)}
+.histr .v{font-weight:700}.histr .meta{color:var(--txt3);font-size:12.5px}.histr .esp2{flex:1}
 @media(max-width:1020px){.stats{grid-template-columns:repeat(2,1fr)}th:nth-child(4),td:nth-child(4){display:none}}
 @media(max-width:680px){.stats{grid-template-columns:1fr}th:nth-child(5),td:nth-child(5){display:none}}
 """
@@ -505,7 +508,7 @@ _SCRIPT = r"""
 const $=(s,r=document)=>r.querySelector(s);
 function h(tag,attrs,...kids){const e=document.createElement(tag);for(const[k,v]of Object.entries(attrs||{})){if(k==='class')e.className=v;else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else if(v!==false&&v!=null)e.setAttribute(k,v)}
 for(const k of kids.flat()){if(k==null||k===false)continue;e.append(k.nodeType?k:document.createTextNode(String(k)))}return e}
-let DADOS={stats:{},users:[]},FILTRO='todos',BUSCA='';
+let DADOS={stats:{},users:[]},FILTRO='todos',BUSCA='',VERS={releases:[],atual:null};
 function toast(msg,erro){const t=h('div',{class:'toast'+(erro?' erro':'')},msg);$('#toasts').append(t);setTimeout(()=>t.remove(),erro?6000:3500)}
 async function api(caminho,corpo){const r=await fetch(caminho,{method:corpo?'POST':'GET',headers:{'Content-Type':'application/json','X-CSRF':CSRF},body:corpo?JSON.stringify(corpo):undefined,credentials:'same-origin'});
 if(r.status===401){location.reload();throw new Error('sessão expirada')}const d=await r.json().catch(()=>({}));if(!r.ok||d.ok===false)throw new Error(d.mensagem||'Falha na operação');return d}
@@ -560,23 +563,28 @@ h('div',{style:'display:flex;gap:10px'},h('button',{class:'btn',onclick:fecharMo
 if(hw.value.trim()!==(u.hwid||''))await api('/admin/api/acao',{acao:'definir_hwid',uid:u.id,hwid:hw.value.trim()});
 if(n.value.trim()!==(u.note||''))await api('/admin/api/acao',{acao:'nota',uid:u.id,nota:n.value});if(s.value){await api('/admin/api/acao',{acao:'senha',uid:u.id,senha:s.value});toast('Nova senha: '+s.value)}
 toast('Alterações salvas.');fecharModal();carregar()}catch(e){toast(e.message,true)}}},'Salvar'))))}
-async function modalVersao(){let at=null;try{at=await fetch('/api/version',{credentials:'same-origin'}).then(r=>r.json())}catch(e){}
-const info=at&&at.version?h('p',{},'Versão publicada agora: ',h('b',{},at.version),at.mandatory?' (obrigatória)':'',at.size?' · '+Math.round(at.size/1048576)+' MB':''):h('p',{},'Nenhuma versão publicada ainda. Os bots não recebem aviso de atualização até você publicar a primeira.');
+async function carregarVersao(silencioso){try{VERS=await api('/admin/api/releases')}catch(e){if(!silencioso)VERS={releases:[],atual:null}}pintarVersao()}
+function pintarVersao(){const b=$('#versao');const a=VERS&&VERS.atual;b.textContent=a?('▲ Versão v'+a.version):('▲ Versão do app');
+b.title=a?('Publicada: v'+a.version+(a.mandatory?' (obrigatória)':'')+' · '+a.size_mb+' MB · '+a.created_at):'Nenhuma versão publicada ainda'}
+function removerVersao(r){confirmar('Remover a versão v'+r.version+'?','Os bots deixam de receber esta versão e o arquivo é apagado do servidor. Não dá para desfazer.','Remover versão',async()=>{try{const d=await api('/admin/api/release/remover',{id:r.id});toast(d.mensagem);await carregarVersao();modalVersao()}catch(e){toast(e.message,true)}},true)}
+function modalVersao(){const a=VERS&&VERS.atual;
+const info=a?h('div',{class:'caixa'},'Versão atual publicada:  v'+a.version+(a.mandatory?'  (obrigatória)':'')+'\n'+a.size_mb+' MB  ·  enviada em '+a.created_at+(a.notes?'\n\nNotas: '+a.notes:'')):h('p',{},'Nenhuma versão publicada ainda. Os bots não recebem aviso de atualização até você publicar a primeira.');
 const file=h('input',{type:'file',class:'campo',accept:'.exe,.zip'}),v=h('input',{class:'campo',placeholder:'ex.: 2.2.0'}),nt=h('input',{class:'campo',placeholder:'o que mudou nesta versão (opcional)',maxlength:500}),mand=h('input',{type:'checkbox'});
 const barra=h('div',{class:'prog'},h('i',{})),bt=h('button',{class:'btn pri'},'Publicar versão');
 function enviar(){const f=file.files[0];if(!f)return toast('Escolha o arquivo .exe.',true);if(!/^\d+(\.\d+){0,3}$/.test(v.value.trim()))return toast('Versão no formato 2.2.0',true);
 const fd=new FormData();fd.append('file',f);fd.append('version',v.value.trim());fd.append('notes',nt.value);fd.append('mandatory',mand.checked?'1':'0');
 bt.disabled=true;bt.textContent='Enviando...';barra.style.display='block';const x=new XMLHttpRequest();x.open('POST','/admin/api/release');x.setRequestHeader('X-CSRF',CSRF);
 x.upload.onprogress=e=>{if(e.lengthComputable)barra.firstChild.style.width=(e.loaded/e.total*100)+'%'};
-x.onload=()=>{bt.disabled=false;bt.textContent='Publicar versão';let d={};try{d=JSON.parse(x.responseText)}catch(e){}if(x.status<300&&d.ok!==false){toast(d.mensagem||'Publicado.');fecharModal();carregar()}else{barra.style.display='none';toast(d.mensagem||'Falha ao enviar.',true)}};
+x.onload=async()=>{bt.disabled=false;bt.textContent='Publicar versão';let d={};try{d=JSON.parse(x.responseText)}catch(e){}if(x.status<300&&d.ok!==false){toast(d.mensagem||'Publicado.');await carregarVersao();modalVersao();carregar()}else{barra.style.display='none';toast(d.mensagem||'Falha ao enviar.',true)}};
 x.onerror=()=>{bt.disabled=false;bt.textContent='Publicar versão';barra.style.display='none';toast('Falha de rede no envio.',true)};x.send(fd)}
 bt.addEventListener('click',enviar);
+const lista=(VERS&&VERS.releases&&VERS.releases.length)?h('div',{},h('label',{},'Histórico de versões ('+VERS.releases.length+')'),h('div',{class:'hist'},...VERS.releases.map(r=>h('div',{class:'histr'},h('span',{class:'v'},'v'+r.version),h('span',{class:'meta'},r.size_mb+' MB · '+r.created_at+(r.mandatory?' · obrigatória':'')),h('span',{class:'esp2'}),h('button',{class:'btn mini per',onclick:()=>removerVersao(r)},'Remover')))):null;
 abrirModal(h('h2',{},'Versão do aplicativo'),info,h('label',{},'Arquivo do bot (.exe)'),file,h('label',{},'Número da versão'),v,h('label',{},'Notas da versão'),nt,
-h('label',{class:'check'},mand,'Atualização obrigatória (o bot não deixa usar a versão antiga)'),barra,h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),bt))}
+h('label',{class:'check'},mand,'Atualização obrigatória (o bot não deixa usar a versão antiga)'),barra,lista,h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),bt))}
 $('#versao').addEventListener('click',modalVersao);
 $('#busca').addEventListener('input',e=>{BUSCA=e.target.value;desenhar()});$('#nova').addEventListener('click',modalNova);
 $('#veu').addEventListener('mousedown',e=>{if(e.target.id==='veu')fecharModal()});document.addEventListener('keydown',e=>{if(e.key==='Escape')fecharModal()});
-carregar();setInterval(()=>{if(!$('#veu').classList.contains('on'))carregar(true)},15000);
+carregar();carregarVersao(true);setInterval(()=>{if(!$('#veu').classList.contains('on')){carregar(true);carregarVersao(true)}},15000);
 """
 
 
@@ -712,6 +720,45 @@ async def admin_api_release(request: Request, version: str = Form(...),
                     (version, filename, orig, sha.hexdigest(), tam, 1 if mandatory in ("1", "true", "on") else 0,
                      notes.strip()[:500], _agora_txt()))
     return {"ok": True, "mensagem": f"Versão {version} publicada ({tam // 1048576} MB)."}
+
+
+@app.get("/admin/api/releases")
+def admin_api_releases(request: Request):
+    """Lista todas as versões publicadas (para o painel mostrar o que está guardado)."""
+    csrf = _admin_sessao(request)
+    if not csrf or not hmac.compare_digest(request.headers.get("x-csrf", ""), csrf):
+        return _erro(401, "nao_autorizado", "Sessão expirada.")
+    with _db() as con:
+        rows = con.execute("SELECT * FROM releases ORDER BY id DESC").fetchall()
+    rels = [{
+        "id": r["id"], "version": r["version"], "size": r["size"],
+        "size_mb": round(r["size"] / 1048576, 1), "mandatory": bool(r["mandatory"]),
+        "notes": r["notes"], "orig_name": r["orig_name"], "created_at": (r["created_at"] or "")[:16],
+    } for r in rows]
+    return {"ok": True, "releases": rels, "atual": rels[0] if rels else None}
+
+
+@app.post("/admin/api/release/remover")
+async def admin_api_release_remover(request: Request):
+    """Apaga uma versão publicada (linha no banco + arquivo em releases/)."""
+    csrf = _admin_sessao(request)
+    if not csrf or not hmac.compare_digest(request.headers.get("x-csrf", ""), csrf):
+        return _erro(401, "nao_autorizado", "Sessão expirada.")
+    try:
+        dados = _json.loads((await request.body()) or b"{}")
+        rid = int(dados.get("id"))
+    except Exception:
+        return _erro(400, "dados_invalidos", "Versão inválida.")
+    with _db() as con:
+        r = con.execute("SELECT * FROM releases WHERE id=?", (rid,)).fetchone()
+        if not r:
+            return _erro(404, "nao_achou", "Versão não encontrada.")
+        con.execute("DELETE FROM releases WHERE id=?", (rid,))
+    try:
+        (RELEASES_DIR / r["filename"]).unlink(missing_ok=True)
+    except Exception:
+        pass
+    return {"ok": True, "mensagem": f"Versão {r['version']} removida."}
 
 
 @app.post("/admin/login")

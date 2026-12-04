@@ -32,7 +32,8 @@ from pydantic import BaseModel
 
 DB_PATH = os.environ.get("LICENCA_DB") or str(Path(__file__).resolve().parent / "licencas.db")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
-ADMIN_USER = (os.environ.get("ADMIN_USER", "") or "admin").strip()  # usuário do admin-mestre
+ADMIN_USER = (os.environ.get("ADMIN_USER", "") or "admin").strip()  # usuário do GESTOR (só cuida de admins)
+OPERACAO_USER = (os.environ.get("OPERACAO_USER", "") or "operacao").strip()  # admin comum que recebe as licenças antigas
 COOKIE_SEGURO = os.environ.get("LICENCA_HTTPS", "1") != "0"
 
 TOKEN_TTL = 15 * 60        # validade do token (renovada a cada heartbeat)
@@ -115,8 +116,9 @@ def _init_db() -> None:
 
 
 def _bootstrap_master() -> None:
-    """Garante que o admin-mestre existe, com usuário/senha vindos das variáveis de
-    ambiente (ADMIN_USER / ADMIN_PASSWORD). As licenças sem dono passam a ser dele."""
+    """Garante o GESTOR (admin-mestre), com usuário/senha vindos das variáveis de ambiente
+    (ADMIN_USER / ADMIN_PASSWORD). O gestor NÃO possui licenças: as licenças antigas (sem
+    dono, ou que tenham ficado no gestor) vão para um admin comum 'operacao'."""
     if not ADMIN_PASSWORD:
         return
     with _db() as con:
@@ -124,16 +126,30 @@ def _bootstrap_master() -> None:
         ph = _hash_senha(ADMIN_PASSWORD, salt)
         mestre = con.execute("SELECT * FROM admins WHERE is_master = 1").fetchone()
         if mestre:
-            # mantém o env como fonte da verdade do mestre (usuário e senha)
+            # mantém o env como fonte da verdade do gestor (usuário e senha)
             con.execute("UPDATE admins SET username = ?, pw_hash = ?, pw_salt = ? WHERE id = ?",
                         (ADMIN_USER, ph, salt, mestre["id"]))
             mid = mestre["id"]
         else:
             con.execute("INSERT INTO admins (username, pw_hash, pw_salt, is_master, note, created_at) "
-                        "VALUES (?,?,?,1,?,?)", (ADMIN_USER, ph, salt, "Admin mestre", _agora_txt()))
+                        "VALUES (?,?,?,1,?,?)", (ADMIN_USER, ph, salt, "Gestor de admins", _agora_txt()))
             mid = con.execute("SELECT id FROM admins WHERE is_master = 1").fetchone()["id"]
-        # licenças antigas (sem dono) ficam com o mestre
-        con.execute("UPDATE users SET owner_id = ? WHERE owner_id IS NULL", (mid,))
+        # O gestor não administra licenças: mover as órfãs (e as que por engano
+        # ficaram no gestor) para um admin comum 'operacao'.
+        precisa = con.execute("SELECT COUNT(*) n FROM users WHERE owner_id IS NULL OR owner_id = ?",
+                              (mid,)).fetchone()["n"]
+        if precisa:
+            op = con.execute("SELECT id FROM admins WHERE username = ?", (OPERACAO_USER,)).fetchone()
+            if op:
+                opid = op["id"]
+            else:
+                s2 = secrets.token_bytes(16)
+                con.execute("INSERT INTO admins (username, pw_hash, pw_salt, is_master, note, created_at) "
+                            "VALUES (?,?,?,0,?,?)",
+                            (OPERACAO_USER, _hash_senha(secrets.token_urlsafe(9), s2), s2,
+                             "Licenças migradas — defina a senha pelo gestor (Editar)", _agora_txt()))
+                opid = con.execute("SELECT id FROM admins WHERE username = ?", (OPERACAO_USER,)).fetchone()["id"]
+            con.execute("UPDATE users SET owner_id = ? WHERE owner_id IS NULL OR owner_id = ?", (opid, mid))
 
 
 _init_db()
@@ -733,25 +749,40 @@ const lista=(VERS&&VERS.releases&&VERS.releases.length)?h('div',{},h('label',{},
 abrirModal(h('h2',{},'Versão do aplicativo'),info,h('label',{},'Arquivo do bot'),drop,h('label',{},'Número da versão'),v,h('label',{},'Notas da versão'),nt,
 h('label',{class:'check'},mand,'Atualização obrigatória (o bot não deixa usar a versão antiga)'),prog,lista,h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),bt))}
 async function carregarAdmins(sil){try{const d=await api('/admin/api/admins');ADMINS=d.admins||[]}catch(e){if(!sil)toast(e.message,true)}}
-function modalAdmins(){const corpo=h('div',{});
-corpo.replaceChildren(h('div',{class:'hist'},...ADMINS.map(a=>h('div',{class:'histr'},h('span',{class:'v'},a.username+(a.master?' ⭐':'')),h('span',{class:'meta'},a.licencas+' licença(s)'+(a.last_login?' · último acesso '+a.last_login:' · nunca entrou')),h('span',{class:'esp2'}),a.master?h('span',{class:'meta'},'mestre'):h('button',{class:'btn mini',onclick:()=>modalEditarAdmin(a)},'Editar')))));
-abrirModal(h('h2',{},'Admins'),h('p',{},'Cada admin só vê e gerencia as próprias licenças. Você (mestre) vê todas e pode transferir pela tela de editar a licença.'),corpo,h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Fechar'),h('button',{class:'btn pri',onclick:modalNovoAdmin},'+ Novo admin')))}
+function desenharAdmins(){const corpo=$('#linhasAdm');if(!corpo)return;const q=BUSCA.trim().toLowerCase();
+const lista=ADMINS.filter(a=>!q||(a.username+' '+(a.note||'')).toLowerCase().includes(q));
+if(!lista.length){corpo.replaceChildren(h('tr',{},h('td',{colspan:5,class:'vazio'},ADMINS.length?'Nenhum admin corresponde à busca.':'Nenhum admin ainda. Clique em "+ Novo admin".')));return}
+corpo.replaceChildren(...lista.map(a=>h('tr',{},
+h('td',{},h('div',{class:'cliente'},avatar({username:a.username}),h('div',{},h('div',{class:'nome'},a.username+(a.master?' ⭐':'')),a.note?h('div',{class:'mudo'},a.note):(a.master?h('div',{class:'mudo'},'gestor (controlado pelo servidor)'):null)))),
+h('td',{},h('span',{class:'tag ativo'},h('span',{class:'pt',style:'background:currentColor'}),a.licencas+' licença(s)')),
+h('td',{},a.created_at||'—'),
+h('td',{},a.last_login||h('span',{class:'mudo'},'nunca entrou')),
+h('td',{},h('div',{class:'acoes'},a.master?h('span',{class:'mudo'},'—'):h('button',{class:'btn mini',onclick:()=>modalEditarAdmin(a)},'Editar'))))))}
 function modalNovoAdmin(){const u=h('input',{class:'campo',placeholder:'ex.: revenda_joao',maxlength:60}),s=h('input',{class:'campo',value:senhaAleatoria()}),n=h('input',{class:'campo',placeholder:'opcional — nome da pessoa, contato...',maxlength:200});
 abrirModal(h('h2',{},'Novo admin'),h('p',{},'Ele entra no painel com este usuário e senha, e começa sem nenhuma licença.'),h('label',{},'Usuário'),u,h('label',{},'Senha'),
 h('div',{class:'linha'},s,h('button',{class:'btn',onclick:()=>{s.value=senhaAleatoria()}},'Gerar')),h('label',{},'Observação'),n,
-rodape(h('button',{class:'btn pri',onclick:async()=>{try{const d=await api('/admin/api/admin',{acao:'criar',usuario:u.value.trim(),senha:s.value,nota:n.value});toast(d.mensagem);await carregarAdmins();modalAdminCriado(u.value.trim(),s.value)}catch(e){toast(e.message,true)}}},'Criar admin')))}
+rodape(h('button',{class:'btn pri',onclick:async()=>{try{const d=await api('/admin/api/admin',{acao:'criar',usuario:u.value.trim(),senha:s.value,nota:n.value});toast(d.mensagem);await carregarAdmins();desenharAdmins();modalAdminCriado(u.value.trim(),s.value)}catch(e){toast(e.message,true)}}},'Criar admin')))}
 function modalAdminCriado(usuario,senha){const txt='Painel: '+location.origin+'/admin\nUsuário: '+usuario+'\nSenha: '+senha;
 abrirModal(h('h2',{},'Admin criado'),h('p',{},'Envie estes dados para a pessoa. A senha não será mostrada de novo.'),h('div',{class:'caixa'},txt),
-h('div',{class:'rodape'},h('button',{class:'btn',onclick:()=>navigator.clipboard.writeText(txt).then(()=>toast('Copiado.'),()=>toast('Não consegui copiar.',true))},'Copiar'),h('button',{class:'btn pri',onclick:modalAdmins},'Concluir')))}
+h('div',{class:'rodape'},h('button',{class:'btn',onclick:()=>navigator.clipboard.writeText(txt).then(()=>toast('Copiado.'),()=>toast('Não consegui copiar.',true))},'Copiar'),h('button',{class:'btn pri',onclick:fecharModal},'Concluir')))}
 function modalEditarAdmin(a){const s=h('input',{class:'campo',placeholder:'deixe vazio para não trocar'}),n=h('input',{class:'campo',value:a.note||'',maxlength:200});
 abrirModal(h('h2',{},'Editar admin — '+a.username),h('p',{},a.licencas+' licença(s) · criado em '+(a.created_at||'—')),h('label',{},'Nova senha'),
 h('div',{class:'linha'},s,h('button',{class:'btn',onclick:()=>{s.value=senhaAleatoria()}},'Gerar')),h('label',{},'Observação'),n,
-h('div',{class:'rodape',style:'justify-content:space-between'},h('button',{class:'btn per',onclick:()=>confirmar('Excluir o admin '+a.username+'?','As '+a.licencas+' licença(s) dele passam para você (mestre). O admin é removido e desconectado na hora.','Excluir admin',async()=>{try{const d=await api('/admin/api/admin',{acao:'excluir',aid:a.id});toast(d.mensagem);await carregarAdmins();await carregar();modalAdmins()}catch(e){toast(e.message,true)}},true)},'Excluir admin'),
-h('div',{style:'display:flex;gap:10px'},h('button',{class:'btn',onclick:modalAdmins},'Voltar'),h('button',{class:'btn pri',onclick:async()=>{try{if(n.value.trim()!==(a.note||''))await api('/admin/api/admin',{acao:'nota',aid:a.id,nota:n.value});if(s.value)await api('/admin/api/admin',{acao:'senha',aid:a.id,senha:s.value});toast('Salvo.'+(s.value?' Nova senha: '+s.value:''));await carregarAdmins();modalAdmins()}catch(e){toast(e.message,true)}}},'Salvar'))))}
-if(MASTER){$('#versao').addEventListener('click',modalVersao);$('#admins').addEventListener('click',modalAdmins);}
-$('#busca').addEventListener('input',e=>{BUSCA=e.target.value;desenhar()});$('#nova').addEventListener('click',modalNova);
+h('div',{class:'rodape',style:'justify-content:space-between'},h('button',{class:'btn per',onclick:()=>confirmar('Excluir o admin '+a.username+'?','As '+a.licencas+' licença(s) dele passam para o gestor. O admin é removido e desconectado na hora.','Excluir admin',async()=>{try{const d=await api('/admin/api/admin',{acao:'excluir',aid:a.id});toast(d.mensagem);await carregarAdmins();desenharAdmins();fecharModal()}catch(e){toast(e.message,true)}},true)},'Excluir admin'),
+h('div',{style:'display:flex;gap:10px'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),h('button',{class:'btn pri',onclick:async()=>{try{if(n.value.trim()!==(a.note||''))await api('/admin/api/admin',{acao:'nota',aid:a.id,nota:n.value});if(s.value)await api('/admin/api/admin',{acao:'senha',aid:a.id,senha:s.value});toast('Salvo.'+(s.value?' Nova senha: '+s.value:''));await carregarAdmins();desenharAdmins();fecharModal()}catch(e){toast(e.message,true)}}},'Salvar'))))}
+if(MASTER){
+const bv=$('#versao');if(bv)bv.addEventListener('click',modalVersao);
+const bn=$('#novoAdmin');if(bn)bn.addEventListener('click',modalNovoAdmin);
+const ba=$('#buscaAdm');if(ba)ba.addEventListener('input',e=>{BUSCA=e.target.value;desenharAdmins()});
+carregarVersao(true);carregarAdmins(true).then(desenharAdmins);
+setInterval(()=>{if(!$('#veu').classList.contains('on')){carregarAdmins(true).then(desenharAdmins);carregarVersao(true)}},15000);
+}else{
+const bb=$('#busca');if(bb)bb.addEventListener('input',e=>{BUSCA=e.target.value;desenhar()});
+const bnv=$('#nova');if(bnv)bnv.addEventListener('click',modalNova);
+carregar();
+setInterval(()=>{if(!$('#veu').classList.contains('on'))carregar(true)},15000);
+}
 $('#veu').addEventListener('mousedown',e=>{if(e.target.id==='veu')fecharModal()});document.addEventListener('keydown',e=>{if(e.key==='Escape')fecharModal()});
-carregar();if(MASTER){carregarVersao(true);carregarAdmins(true)}setInterval(()=>{if(!$('#veu').classList.contains('on')){carregar(true);if(MASTER)carregarVersao(true)}},15000);
 """
 
 
@@ -784,23 +815,35 @@ def admin_home(request: Request, msg: str = ""):
             f"<button class='btn pri' style='width:100%;margin-top:16px;padding:12px'>Entrar</button></form></div></body></html>")
     csrf = ctx["csrf"]
     nonce = secrets.token_urlsafe(16)
-    saud = f"Olá, {html.escape(ctx['user'])}" + (" · mestre" if ctx["master"] else "")
-    botoes_mestre = (f"<button class='btn' id='admins'>&#128100; Admins</button>"
-                     f"<button class='btn' id='versao'>&#9650; Versão do app</button>") if ctx["master"] else ""
-    corpo = (
-        _cabecalho("Licenças — STAKE BOT")
-        + f"<div class='topo'>{_MARCA}<span class='sub'>{saud}</span><span class='esp'></span>"
-          f"<form method='post' action='/admin/sair' style='margin:0'><input type='hidden' name='csrf' value='{html.escape(csrf)}'>"
-          f"<button class='btn'>Sair</button></form></div>"
-          f"<div class='wrap'><div class='stats' id='stats'></div>"
-          f"<div class='barra'><input class='busca' id='busca' placeholder='Buscar por usuário, observação, máquina ou IP...'>"
-          f"{botoes_mestre}"
-          f"<button class='btn pri' id='nova'>+ Nova licença</button></div>"
-          f"<div class='painel'><table><thead><tr><th>Usuário</th><th>Situação</th><th>Validade</th><th>Máquina</th>"
-          f"<th>Último acesso</th><th style='text-align:right'>Ações</th></tr></thead><tbody id='linhas'>"
-          f"<tr><td colspan='6' class='vazio'>Carregando...</td></tr></tbody></table></div></div>"
-          f"<div class='veu' id='veu'><div class='modal' id='modal'></div></div><div id='toasts'></div>"
-          f"<script nonce='{nonce}'>const CSRF={_json.dumps(csrf)};const MASTER={_json.dumps(ctx['master'])};const EU={_json.dumps(ctx['user'])};{_SCRIPT}</script></body></html>")
+
+    def _topo(sub):
+        return (f"<div class='topo'>{_MARCA}<span class='sub'>{sub}</span><span class='esp'></span>"
+                f"<form method='post' action='/admin/sair' style='margin:0'><input type='hidden' name='csrf' value='{html.escape(csrf)}'>"
+                f"<button class='btn'>Sair</button></form></div>")
+
+    if ctx["master"]:
+        # GESTOR: administra apenas os admins (+ versão do app). Sem painel de licenças.
+        miolo = (_topo(f"Gestor de admins — {html.escape(ctx['user'])}")
+                 + "<div class='wrap'>"
+                   "<div class='barra'><input class='busca' id='buscaAdm' placeholder='Buscar admin...'>"
+                   "<button class='btn' id='versao'>&#9650; Versão do app</button>"
+                   "<button class='btn pri' id='novoAdmin'>+ Novo admin</button></div>"
+                   "<div class='painel'><table><thead><tr><th>Admin</th><th>Licenças</th><th>Criado</th>"
+                   "<th>Último acesso</th><th style='text-align:right'>Ações</th></tr></thead>"
+                   "<tbody id='linhasAdm'><tr><td colspan='5' class='vazio'>Carregando...</td></tr></tbody></table></div></div>")
+    else:
+        # ADMIN COMUM: painel só com as próprias licenças.
+        miolo = (_topo(f"Olá, {html.escape(ctx['user'])}")
+                 + "<div class='wrap'><div class='stats' id='stats'></div>"
+                   "<div class='barra'><input class='busca' id='busca' placeholder='Buscar por usuário, observação, máquina ou IP...'>"
+                   "<button class='btn pri' id='nova'>+ Nova licença</button></div>"
+                   "<div class='painel'><table><thead><tr><th>Usuário</th><th>Situação</th><th>Validade</th><th>Máquina</th>"
+                   "<th>Último acesso</th><th style='text-align:right'>Ações</th></tr></thead><tbody id='linhas'>"
+                   "<tr><td colspan='6' class='vazio'>Carregando...</td></tr></tbody></table></div></div>")
+    corpo = (_cabecalho("Licenças — STAKE BOT") + miolo
+             + "<div class='veu' id='veu'><div class='modal' id='modal'></div></div><div id='toasts'></div>"
+             + f"<script nonce='{nonce}'>const CSRF={_json.dumps(csrf)};const MASTER={_json.dumps(ctx['master'])};"
+               f"const EU={_json.dumps(ctx['user'])};{_SCRIPT}</script></body></html>")
     return _resposta_html(corpo, nonce)
 
 

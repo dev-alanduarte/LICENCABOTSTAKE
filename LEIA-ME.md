@@ -33,6 +33,8 @@ After=network.target
 WorkingDirectory=/opt/servidor_licenca
 Environment=ADMIN_PASSWORD=SENHA-FORTE-AQUI
 Environment=ADMIN_USER=admin
+# opcional: nome do admin comum que recebe as licenças antigas (padrão: operacao)
+Environment=OPERACAO_USER=operacao
 ExecStart=/opt/servidor_licenca/venv/bin/uvicorn servidor:app --host 127.0.0.1 --port 8000
 Restart=always
 
@@ -65,7 +67,7 @@ O Caddy emite e renova o certificado sozinho. As portas 80 e 443 precisam estar 
 ## 6. Testar
 
 - Abra `https://licenca.seudominio.com/api/ping` — deve aparecer `{"ok":true}`.
-- Abra `https://licenca.seudominio.com/admin`, entre com **usuário `admin`** (ou o que você pôs em `ADMIN_USER`) e a senha de `ADMIN_PASSWORD`, e crie uma conta.
+- Abra `https://licenca.seudominio.com/admin`, entre com **usuário `admin`** (ou o que você pôs em `ADMIN_USER`) e a senha de `ADMIN_PASSWORD`. Você cai na tela do **gestor** (lista de admins). As licenças são gerenciadas entrando como um admin comum — veja a seção "Admins" abaixo.
 
 ## 7. Ligar a licença no bot
 
@@ -89,22 +91,27 @@ Com essa linha vazia a licença fica desligada e o bot abre sem pedir login.
 
 A lista se atualiza sozinha a cada 15 segundos.
 
-## Vários admins (isolados)
+## Admins (gestor + admins comuns)
 
-O login do painel agora é por **usuário + senha**. Existem dois tipos de admin:
+O login do painel agora é por **usuário + senha**. Há dois papéis **separados**:
 
-- **Admin mestre:** é você. O usuário dele vem de `ADMIN_USER` (padrão `admin`) e a senha de `ADMIN_PASSWORD`, no `licenca.service`. Para trocar o usuário/senha do mestre, altere essas variáveis e rode `sudo systemctl restart licenca`. O mestre **vê todas** as licenças (com o nome do dono embaixo de cada uma) e tem os botões **Admins** e **Versão do app**.
-- **Admins comuns (ex.: revenda):** criados pelo mestre no botão **Admins → + Novo admin**. Cada um entra com o próprio usuário/senha e **só vê e gerencia as próprias licenças** — não enxerga as dos outros, nem publica versão do app.
+- **Gestor** (o admin-mestre, que é você): usuário em `ADMIN_USER` (padrão `admin`), senha em `ADMIN_PASSWORD`. O painel dele é só a **lista de admins** — ele **cria/edita/remove admins** e **publica a versão do app**. O gestor **não** vê nem mexe em licenças. Para trocar o usuário/senha do gestor, altere as variáveis no `licenca.service` e rode `sudo systemctl restart licenca`.
+- **Admins comuns** (ex.: `operacao`, revendas): criados pelo gestor. Cada um entra com o próprio usuário/senha e vê **só o painel das próprias licenças** — não enxerga as dos outros admins e **não** controla admins nem publica versão.
 
-Como usar:
+Como usar (como gestor):
 
-- **Criar um admin:** botão **Admins → + Novo admin**. O painel mostra usuário/senha e o endereço para você enviar à pessoa.
-- **Separar clientes para outro admin:** abra **Editar** na licença e troque o campo **Dono (admin responsável)**. Só o mestre vê esse campo. É assim que você "tira" licenças suas e passa para o admin 2.
-- **Novas licenças** nascem no nome de quem as criou (o admin logado).
-- **Excluir um admin:** em **Admins → Editar → Excluir admin**. As licenças dele voltam automaticamente para o mestre (nada é perdido).
-- Trocar a senha ou excluir um admin **desconecta** ele na hora.
+- **Criar um admin:** botão **+ Novo admin**. O painel mostra usuário/senha e o endereço para você enviar à pessoa.
+- **Trocar a senha de um admin / observação:** **Editar** na linha do admin.
+- **Excluir um admin:** **Editar → Excluir admin**. As licenças dele voltam automaticamente para o `operacao`/gestor (nada é perdido). Trocar a senha ou excluir **desconecta** o admin na hora.
 
-> Ao atualizar para esta versão, as licenças antigas (as 29 que você já tinha) passam automaticamente a ser do **mestre**. Entre no painel com usuário `admin` (ou o seu `ADMIN_USER`) e a senha de sempre.
+Gerenciar licenças é feito **entrando como um admin comum** (ex.: `operacao`), onde fica o painel de licenças (criar, renovar, bloquear, liberar máquina, etc.).
+
+> **Ao atualizar para esta versão**, as suas licenças antigas (as 29) passam automaticamente para um admin comum chamado **`operacao`**. Faça assim:
+> 1. Entre no painel como **gestor** (usuário `admin` ou seu `ADMIN_USER`, senha de sempre).
+> 2. Em **Editar** na linha do `operacao`, defina uma **senha** para ele.
+> 3. Saia e entre como **`operacao`** com essa senha — lá estão as 29 licenças.
+>
+> Para dar licenças a uma revenda, crie o admin dela e, por enquanto, ela cria as próprias licenças (cada admin é isolado).
 
 ## Atualização do bot (versões)
 

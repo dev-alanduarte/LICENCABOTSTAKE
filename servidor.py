@@ -32,6 +32,7 @@ from pydantic import BaseModel
 
 DB_PATH = os.environ.get("LICENCA_DB") or str(Path(__file__).resolve().parent / "licencas.db")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
+ADMIN_USER = (os.environ.get("ADMIN_USER", "") or "admin").strip()  # usuário do admin-mestre
 COOKIE_SEGURO = os.environ.get("LICENCA_HTTPS", "1") != "0"
 
 TOKEN_TTL = 15 * 60        # validade do token (renovada a cada heartbeat)
@@ -92,11 +93,47 @@ def _init_db() -> None:
             created_at TEXT NOT NULL
         );
         """)
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS admins (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            username   TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            pw_hash    BLOB NOT NULL,
+            pw_salt    BLOB NOT NULL,
+            is_master  INTEGER NOT NULL DEFAULT 0,
+            note       TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            last_login TEXT
+        );""")
         # Migração: guarda a última tentativa de login vinda de OUTRA máquina
         cols = {r[1] for r in con.execute("PRAGMA table_info(users)")}
         for col in ("hwid_try", "hwid_try_at", "hwid_try_ip"):
             if col not in cols:
                 con.execute(f"ALTER TABLE users ADD COLUMN {col} TEXT")
+        # Migração: dono de cada licença (qual admin a gerencia)
+        if "owner_id" not in cols:
+            con.execute("ALTER TABLE users ADD COLUMN owner_id INTEGER")
+
+
+def _bootstrap_master() -> None:
+    """Garante que o admin-mestre existe, com usuário/senha vindos das variáveis de
+    ambiente (ADMIN_USER / ADMIN_PASSWORD). As licenças sem dono passam a ser dele."""
+    if not ADMIN_PASSWORD:
+        return
+    with _db() as con:
+        salt = secrets.token_bytes(16)
+        ph = _hash_senha(ADMIN_PASSWORD, salt)
+        mestre = con.execute("SELECT * FROM admins WHERE is_master = 1").fetchone()
+        if mestre:
+            # mantém o env como fonte da verdade do mestre (usuário e senha)
+            con.execute("UPDATE admins SET username = ?, pw_hash = ?, pw_salt = ? WHERE id = ?",
+                        (ADMIN_USER, ph, salt, mestre["id"]))
+            mid = mestre["id"]
+        else:
+            con.execute("INSERT INTO admins (username, pw_hash, pw_salt, is_master, note, created_at) "
+                        "VALUES (?,?,?,1,?,?)", (ADMIN_USER, ph, salt, "Admin mestre", _agora_txt()))
+            mid = con.execute("SELECT id FROM admins WHERE is_master = 1").fetchone()["id"]
+        # licenças antigas (sem dono) ficam com o mestre
+        con.execute("UPDATE users SET owner_id = ? WHERE owner_id IS NULL", (mid,))
 
 
 _init_db()
@@ -145,6 +182,9 @@ def _hoje() -> date:
 
 def _agora_txt() -> str:
     return datetime.now(FUSO_BR).strftime("%Y-%m-%d %H:%M:%S")
+
+
+_bootstrap_master()  # depende de _hash_senha e _agora_txt (definidos acima)
 
 
 def _ip(request: Request) -> str:
@@ -323,17 +363,47 @@ def _resposta_html(corpo: str, nonce: str = "") -> HTMLResponse:
                                         "Content-Security-Policy": csp})
 
 
-def _admin_sessao(request: Request) -> str | None:
-    """Devolve o CSRF da sessão admin válida, ou None."""
+def _admin_ctx(request: Request) -> dict | None:
+    """Devolve a sessão admin válida {csrf, aid, master, user}, ou None."""
     tok = request.cookies.get("adm", "")
     with _lock:
         reg = _admin_sessoes.get(tok)
         if not reg:
             return None
-        if reg[1] < time.time():
+        if reg["exp"] < time.time():
             _admin_sessoes.pop(tok, None)
             return None
-        return reg[0]
+        return reg
+
+
+def _admin_sessao(request: Request) -> str | None:
+    """Compatível com o código antigo: devolve só o CSRF da sessão válida, ou None."""
+    ctx = _admin_ctx(request)
+    return ctx["csrf"] if ctx else None
+
+
+def _admin_por_login(usuario: str, senha: str):
+    """Confere usuário+senha na tabela de admins. Devolve a linha do admin ou None."""
+    if not ADMIN_PASSWORD:
+        return None
+    with _db() as con:
+        a = con.execute("SELECT * FROM admins WHERE username = ?", (usuario,)).fetchone()
+    if not a:
+        return None
+    if not hmac.compare_digest(_hash_senha(senha, a["pw_salt"]), a["pw_hash"]):
+        return None
+    return a
+
+
+def _checa_admin(request: Request, exige_master: bool = False):
+    """Valida sessão + CSRF (cabeçalho X-CSRF). Devolve (ctx, None) se ok,
+    ou (None, resposta_de_erro) para o endpoint devolver direto."""
+    ctx = _admin_ctx(request)
+    if not ctx or not hmac.compare_digest(request.headers.get("x-csrf", ""), ctx["csrf"]):
+        return None, _erro(401, "nao_autorizado", "Sessão expirada.")
+    if exige_master and not ctx["master"]:
+        return None, _erro(403, "sem_permissao", "Só o admin mestre pode fazer isso.")
+    return ctx, None
 
 
 async def _form(request: Request) -> dict[str, str]:
@@ -349,8 +419,9 @@ def _situacao(u: sqlite3.Row) -> str:
     return "ativo"
 
 
-def _executar_acao(f: dict) -> str:
-    """Executa uma ação do painel. Devolve a mensagem; levanta ValueError se os dados forem inválidos."""
+def _executar_acao(f: dict, ctx: dict) -> str:
+    """Executa uma ação do painel. Devolve a mensagem; levanta ValueError se os dados forem inválidos.
+    ctx = sessão do admin (para marcar/conferir o dono da licença)."""
     acao = str(f.get("acao", ""))
 
     def _data(v) -> str | None:
@@ -366,14 +437,16 @@ def _executar_acao(f: dict) -> str:
                 if not usuario or len(usuario) > 60 or len(senha) < 4:
                     raise ValueError("Informe um usuário e uma senha com pelo menos 4 caracteres.")
                 salt = secrets.token_bytes(16)
-                con.execute("INSERT INTO users (username, pw_hash, pw_salt, valid_until, note, created_at) VALUES (?,?,?,?,?,?)",
+                con.execute("INSERT INTO users (username, pw_hash, pw_salt, valid_until, note, created_at, owner_id) VALUES (?,?,?,?,?,?,?)",
                             (usuario, _hash_senha(senha, salt), salt, _data(f.get("data")),
-                             str(f.get("nota", "")).strip()[:200], _agora_txt()))
+                             str(f.get("nota", "")).strip()[:200], _agora_txt(), ctx["aid"]))
                 return f"Licença de '{usuario}' criada."
             uid = int(f.get("uid") or 0)
             u = con.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
             if not u:
                 raise ValueError("Conta não encontrada.")
+            if not ctx["master"] and u["owner_id"] != ctx["aid"]:
+                raise ValueError("Essa licença é de outro admin.")
             derruba = False  # True = encerra a sessão ativa (efeito no próximo sinal de vida do bot)
             if acao == "reset_hwid":
                 con.execute("UPDATE users SET hwid = NULL, hwid_try = NULL, hwid_try_at = NULL, hwid_try_ip = NULL WHERE id = ?", (uid,))
@@ -416,6 +489,15 @@ def _executar_acao(f: dict) -> str:
                 con.execute("UPDATE users SET banned = 0 WHERE id = ?", (uid,)); msg = "Conta desbloqueada."
             elif acao == "excluir":
                 con.execute("DELETE FROM users WHERE id = ?", (uid,)); msg = "Conta excluída."; derruba = True
+            elif acao == "dono":
+                if not ctx["master"]:
+                    raise ValueError("Só o admin mestre pode transferir uma licença.")
+                novo = int(f.get("owner") or 0)
+                dest = con.execute("SELECT username FROM admins WHERE id = ?", (novo,)).fetchone()
+                if not dest:
+                    raise ValueError("Admin de destino não existe.")
+                con.execute("UPDATE users SET owner_id = ? WHERE id = ?", (novo, uid))
+                msg = f"Licença transferida para '{dest['username']}'."
             else:
                 raise ValueError("Ação desconhecida.")
             if derruba:
@@ -423,6 +505,56 @@ def _executar_acao(f: dict) -> str:
             return msg
     except sqlite3.IntegrityError:
         raise ValueError("Já existe uma conta com esse usuário.")
+
+
+def _derruba_admin(aid: int) -> None:
+    """Encerra as sessões ativas de um admin (ao trocar a senha dele ou excluí-lo)."""
+    with _lock:
+        for tok in [t for t, r in _admin_sessoes.items() if r.get("aid") == aid]:
+            _admin_sessoes.pop(tok, None)
+
+
+def _executar_admin(f: dict, ctx: dict) -> str:
+    """Cria/edita/remove um admin (só o mestre chama). Devolve a mensagem."""
+    acao = str(f.get("acao", ""))
+    try:
+        with _db() as con:
+            if acao == "criar":
+                usuario, senha = str(f.get("usuario", "")).strip(), str(f.get("senha", ""))
+                if not usuario or len(usuario) > 60 or len(senha) < 4:
+                    raise ValueError("Informe um usuário e uma senha com pelo menos 4 caracteres.")
+                salt = secrets.token_bytes(16)
+                con.execute("INSERT INTO admins (username, pw_hash, pw_salt, is_master, note, created_at) "
+                            "VALUES (?,?,?,0,?,?)",
+                            (usuario, _hash_senha(senha, salt), salt, str(f.get("nota", "")).strip()[:200], _agora_txt()))
+                return f"Admin '{usuario}' criado."
+            aid = int(f.get("aid") or 0)
+            a = con.execute("SELECT * FROM admins WHERE id = ?", (aid,)).fetchone()
+            if not a:
+                raise ValueError("Admin não encontrado.")
+            if a["is_master"]:
+                raise ValueError("O admin mestre é controlado pelas variáveis do servidor "
+                                 "(ADMIN_USER / ADMIN_PASSWORD), não pelo painel.")
+            if acao == "senha":
+                senha = str(f.get("senha", ""))
+                if len(senha) < 4:
+                    raise ValueError("A senha precisa de pelo menos 4 caracteres.")
+                salt = secrets.token_bytes(16)
+                con.execute("UPDATE admins SET pw_hash = ?, pw_salt = ? WHERE id = ?", (_hash_senha(senha, salt), salt, aid))
+                _derruba_admin(aid)
+                return "Senha do admin trocada."
+            if acao == "nota":
+                con.execute("UPDATE admins SET note = ? WHERE id = ?", (str(f.get("nota", "")).strip()[:200], aid))
+                return "Observação salva."
+            if acao == "excluir":
+                movidas = con.execute("SELECT COUNT(*) n FROM users WHERE owner_id = ?", (aid,)).fetchone()["n"]
+                con.execute("UPDATE users SET owner_id = ? WHERE owner_id = ?", (ctx["aid"], aid))
+                con.execute("DELETE FROM admins WHERE id = ?", (aid,))
+                _derruba_admin(aid)
+                return "Admin excluído." + (f" {movidas} licença(s) passaram para você." if movidas else "")
+            raise ValueError("Ação desconhecida.")
+    except sqlite3.IntegrityError:
+        raise ValueError("Já existe um admin com esse usuário.")
 
 
 _ESTILO = """
@@ -515,7 +647,7 @@ _SCRIPT = r"""
 const $=(s,r=document)=>r.querySelector(s);
 function h(tag,attrs,...kids){const e=document.createElement(tag);for(const[k,v]of Object.entries(attrs||{})){if(k==='class')e.className=v;else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else if(v!==false&&v!=null)e.setAttribute(k,v)}
 for(const k of kids.flat()){if(k==null||k===false)continue;e.append(k.nodeType?k:document.createTextNode(String(k)))}return e}
-let DADOS={stats:{},users:[]},FILTRO='todos',BUSCA='',VERS={releases:[],atual:null};
+let DADOS={stats:{},users:[]},FILTRO='todos',BUSCA='',VERS={releases:[],atual:null},ADMINS=[];
 function toast(msg,erro){const t=h('div',{class:'toast'+(erro?' erro':'')},msg);$('#toasts').append(t);setTimeout(()=>t.remove(),erro?6000:3500)}
 async function api(caminho,corpo){const r=await fetch(caminho,{method:corpo?'POST':'GET',headers:{'Content-Type':'application/json','X-CSRF':CSRF},body:corpo?JSON.stringify(corpo):undefined,credentials:'same-origin'});
 if(r.status===401){location.reload();throw new Error('sessão expirada')}const d=await r.json().catch(()=>({}));if(!r.ok||d.ok===false)throw new Error(d.mensagem||'Falha na operação');return d}
@@ -536,7 +668,7 @@ val=h('div',{},dataBR(u.valid_until),h('div',{class:'mudo',style:'color:'+cor},d
 const maq=u.hwid?h('div',{},h('span',{class:'mono'},u.hwid.slice(0,12)+'…'),h('div',{class:'mudo'},'vinculada')):h('div',{class:'mudo'},'livre — vincula no 1º login');
 if(u.hwid_try)maq.append(h('div',{style:'margin-top:6px;color:var(--amarelo);font-size:12.5px'},'Outra máquina tentou entrar em '+u.hwid_try_at),h('button',{class:'btn mini',style:'margin-top:5px',onclick:()=>confirmar('Trocar a máquina de '+u.username+'?','Em '+u.hwid_try_at+' alguém com a senha certa tentou entrar de outro computador (ID '+u.hwid_try.slice(0,12)+'…'+(u.hwid_try_ip?', IP '+u.hwid_try_ip:'')+'). Se foi o próprio cliente (trocou de PC ou o ID mudou), aceite. O computador antigo deixa de funcionar.','Trocar para essa máquina',()=>acao({acao:'aceitar_hwid',uid:u.id}))},'Trocar para ela'));
 const visto=u.online?h('div',{class:'online'},h('span',{class:'pt'}),'online'):h('div',{},u.last_seen||'nunca');
-return h('tr',{},h('td',{},h('div',{class:'cliente'},avatar(u),h('div',{},h('div',{class:'nome'},u.username),u.note?h('div',{class:'mudo'},u.note):null))),
+return h('tr',{},h('td',{},h('div',{class:'cliente'},avatar(u),h('div',{},h('div',{class:'nome'},u.username),u.note?h('div',{class:'mudo'},u.note):null,MASTER?h('div',{class:'mudo',style:'color:var(--azul2)'},'▸ '+u.dono):null))),
 h('td',{},h('span',{class:'tag '+u.status},h('span',{class:'pt',style:'background:currentColor'}),rot)),h('td',{},val),h('td',{},maq),
 h('td',{},visto,u.last_ip?h('div',{class:'mudo mono'},u.last_ip):null),
 h('td',{},h('div',{class:'acoes'},h('button',{class:'btn mini',onclick:()=>modalRenovar(u)},'Renovar'),h('button',{class:'btn mini',onclick:()=>modalEditar(u)},'Editar'),
@@ -563,12 +695,15 @@ function modalRenovar(u){const b=(r,d)=>h('button',{class:'btn',style:'flex:1',o
 abrirModal(h('h2',{},'Renovar — '+u.username),h('p',{},u.valid_until?(u.dias_restantes<0?'Venceu em '+dataBR(u.valid_until)+'. Os dias contam a partir de hoje.':'Vale até '+dataBR(u.valid_until)+'. Os dias são somados a essa data.'):'Esta licença não tem validade. Renovar define uma data a partir de hoje.'),
 h('div',{class:'linha'},b('+7 dias',7),b('+30 dias',30),b('+90 dias',90),b('+1 ano',365)),rodape())}
 function modalEditar(u){const v=seletorValidade(u.valid_until),s=h('input',{class:'campo',placeholder:'deixe vazio para não trocar'}),n=h('input',{class:'campo',value:u.note||'',maxlength:200}),hw=h('input',{class:'campo mono',value:u.hwid||'',placeholder:'vazio = livre (vincula no próximo login)',maxlength:128});
+const donoSel=MASTER?h('select',{class:'campo'},...ADMINS.map(a=>h('option',{value:a.id,selected:a.id===u.owner_id?'selected':false},a.username+(a.master?' (mestre)':'')))):null;
 abrirModal(h('h2',{},'Editar — '+u.username),h('p',{},'Criada em '+(u.created_at||'—')+(u.last_login?' · último login '+u.last_login:'')),h('label',{},'Validade'),v.no,h('label',{},'Nova senha'),
 h('div',{class:'linha'},s,h('button',{class:'btn',onclick:()=>{s.value=senhaAleatoria()}},'Gerar')),h('label',{},'Observação'),n,h('label',{},'ID da máquina (HWID) — cole aqui o ID que o bot do cliente mostra para trocar'),hw,
+MASTER?h('label',{},'Dono (admin responsável)'):null,donoSel,
 h('div',{class:'rodape',style:'justify-content:space-between'},h('button',{class:'btn per',onclick:()=>confirmar('Excluir '+u.username+'?','A conta e o histórico dela são apagados. Não dá para desfazer.','Excluir de vez',()=>acao({acao:'excluir',uid:u.id}),true)},'Excluir conta'),
 h('div',{style:'display:flex;gap:10px'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),h('button',{class:'btn pri',onclick:async()=>{try{if((v.valor()||null)!==(u.valid_until||null))await api('/admin/api/acao',{acao:'validade',uid:u.id,data:v.valor()});
 if(hw.value.trim()!==(u.hwid||''))await api('/admin/api/acao',{acao:'definir_hwid',uid:u.id,hwid:hw.value.trim()});
 if(n.value.trim()!==(u.note||''))await api('/admin/api/acao',{acao:'nota',uid:u.id,nota:n.value});if(s.value){await api('/admin/api/acao',{acao:'senha',uid:u.id,senha:s.value});toast('Nova senha: '+s.value)}
+if(MASTER&&donoSel&&parseInt(donoSel.value)!==u.owner_id)await api('/admin/api/acao',{acao:'dono',uid:u.id,owner:parseInt(donoSel.value)});
 toast('Alterações salvas.');fecharModal();carregar()}catch(e){toast(e.message,true)}}},'Salvar'))))}
 async function carregarVersao(silencioso){try{VERS=await api('/admin/api/releases')}catch(e){if(!silencioso)VERS={releases:[],atual:null}}pintarVersao()}
 function pintarVersao(){const b=$('#versao');const a=VERS&&VERS.atual;b.textContent=a?('▲ Versão v'+a.version):('▲ Versão do app');
@@ -597,10 +732,26 @@ bt.addEventListener('click',enviar);
 const lista=(VERS&&VERS.releases&&VERS.releases.length)?h('div',{},h('label',{},'Histórico de versões ('+VERS.releases.length+')'),h('div',{class:'hist'},...VERS.releases.map(r=>h('div',{class:'histr'},h('span',{class:'v'},'v'+r.version),h('span',{class:'meta'},r.size_mb+' MB · '+r.created_at+(r.mandatory?' · obrigatória':'')),h('span',{class:'esp2'}),h('button',{class:'btn mini per',onclick:()=>removerVersao(r)},'Remover'))))):null;
 abrirModal(h('h2',{},'Versão do aplicativo'),info,h('label',{},'Arquivo do bot'),drop,h('label',{},'Número da versão'),v,h('label',{},'Notas da versão'),nt,
 h('label',{class:'check'},mand,'Atualização obrigatória (o bot não deixa usar a versão antiga)'),prog,lista,h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),bt))}
-$('#versao').addEventListener('click',modalVersao);
+async function carregarAdmins(sil){try{const d=await api('/admin/api/admins');ADMINS=d.admins||[]}catch(e){if(!sil)toast(e.message,true)}}
+function modalAdmins(){const corpo=h('div',{});
+corpo.replaceChildren(h('div',{class:'hist'},...ADMINS.map(a=>h('div',{class:'histr'},h('span',{class:'v'},a.username+(a.master?' ⭐':'')),h('span',{class:'meta'},a.licencas+' licença(s)'+(a.last_login?' · último acesso '+a.last_login:' · nunca entrou')),h('span',{class:'esp2'}),a.master?h('span',{class:'meta'},'mestre'):h('button',{class:'btn mini',onclick:()=>modalEditarAdmin(a)},'Editar')))));
+abrirModal(h('h2',{},'Admins'),h('p',{},'Cada admin só vê e gerencia as próprias licenças. Você (mestre) vê todas e pode transferir pela tela de editar a licença.'),corpo,h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Fechar'),h('button',{class:'btn pri',onclick:modalNovoAdmin},'+ Novo admin')))}
+function modalNovoAdmin(){const u=h('input',{class:'campo',placeholder:'ex.: revenda_joao',maxlength:60}),s=h('input',{class:'campo',value:senhaAleatoria()}),n=h('input',{class:'campo',placeholder:'opcional — nome da pessoa, contato...',maxlength:200});
+abrirModal(h('h2',{},'Novo admin'),h('p',{},'Ele entra no painel com este usuário e senha, e começa sem nenhuma licença.'),h('label',{},'Usuário'),u,h('label',{},'Senha'),
+h('div',{class:'linha'},s,h('button',{class:'btn',onclick:()=>{s.value=senhaAleatoria()}},'Gerar')),h('label',{},'Observação'),n,
+rodape(h('button',{class:'btn pri',onclick:async()=>{try{const d=await api('/admin/api/admin',{acao:'criar',usuario:u.value.trim(),senha:s.value,nota:n.value});toast(d.mensagem);await carregarAdmins();modalAdminCriado(u.value.trim(),s.value)}catch(e){toast(e.message,true)}}},'Criar admin')))}
+function modalAdminCriado(usuario,senha){const txt='Painel: '+location.origin+'/admin\nUsuário: '+usuario+'\nSenha: '+senha;
+abrirModal(h('h2',{},'Admin criado'),h('p',{},'Envie estes dados para a pessoa. A senha não será mostrada de novo.'),h('div',{class:'caixa'},txt),
+h('div',{class:'rodape'},h('button',{class:'btn',onclick:()=>navigator.clipboard.writeText(txt).then(()=>toast('Copiado.'),()=>toast('Não consegui copiar.',true))},'Copiar'),h('button',{class:'btn pri',onclick:modalAdmins},'Concluir')))}
+function modalEditarAdmin(a){const s=h('input',{class:'campo',placeholder:'deixe vazio para não trocar'}),n=h('input',{class:'campo',value:a.note||'',maxlength:200});
+abrirModal(h('h2',{},'Editar admin — '+a.username),h('p',{},a.licencas+' licença(s) · criado em '+(a.created_at||'—')),h('label',{},'Nova senha'),
+h('div',{class:'linha'},s,h('button',{class:'btn',onclick:()=>{s.value=senhaAleatoria()}},'Gerar')),h('label',{},'Observação'),n,
+h('div',{class:'rodape',style:'justify-content:space-between'},h('button',{class:'btn per',onclick:()=>confirmar('Excluir o admin '+a.username+'?','As '+a.licencas+' licença(s) dele passam para você (mestre). O admin é removido e desconectado na hora.','Excluir admin',async()=>{try{const d=await api('/admin/api/admin',{acao:'excluir',aid:a.id});toast(d.mensagem);await carregarAdmins();await carregar();modalAdmins()}catch(e){toast(e.message,true)}},true)},'Excluir admin'),
+h('div',{style:'display:flex;gap:10px'},h('button',{class:'btn',onclick:modalAdmins},'Voltar'),h('button',{class:'btn pri',onclick:async()=>{try{if(n.value.trim()!==(a.note||''))await api('/admin/api/admin',{acao:'nota',aid:a.id,nota:n.value});if(s.value)await api('/admin/api/admin',{acao:'senha',aid:a.id,senha:s.value});toast('Salvo.'+(s.value?' Nova senha: '+s.value:''));await carregarAdmins();modalAdmins()}catch(e){toast(e.message,true)}}},'Salvar'))))}
+if(MASTER){$('#versao').addEventListener('click',modalVersao);$('#admins').addEventListener('click',modalAdmins);}
 $('#busca').addEventListener('input',e=>{BUSCA=e.target.value;desenhar()});$('#nova').addEventListener('click',modalNova);
 $('#veu').addEventListener('mousedown',e=>{if(e.target.id==='veu')fecharModal()});document.addEventListener('keydown',e=>{if(e.key==='Escape')fecharModal()});
-carregar();carregarVersao(true);setInterval(()=>{if(!$('#veu').classList.contains('on')){carregar(true);carregarVersao(true)}},15000);
+carregar();if(MASTER){carregarVersao(true);carregarAdmins(true)}setInterval(()=>{if(!$('#veu').classList.contains('on')){carregar(true);if(MASTER)carregarVersao(true)}},15000);
 """
 
 
@@ -620,40 +771,51 @@ def admin_home(request: Request, msg: str = ""):
     if not ADMIN_PASSWORD:
         return _resposta_html(_cabecalho("Painel desativado") + "<div class='login'><h1>Painel desativado</h1>"
                               "<p>Defina a variável de ambiente <b>ADMIN_PASSWORD</b> e reinicie o servidor.</p></div></body></html>")
-    csrf = _admin_sessao(request)
-    if not csrf:
+    ctx = _admin_ctx(request)
+    if not ctx:
         aviso = f"<div class='aviso'>{html.escape(msg)}</div>" if msg else ""
         return _resposta_html(
             _cabecalho("Entrar — Licenças") + f"<div class='login'><img src='{_LOGO_URI}' alt='Stake' class='logo'>"
-            f"<h1>Painel de licenças</h1><p>Acesso restrito ao administrador.</p>{aviso}"
-            f"<form method='post' action='/admin/login'><label>Senha do administrador</label>"
-            f"<input class='campo' type='password' name='senha' autofocus required>"
+            f"<h1>Painel de licenças</h1><p>Entre com seu usuário e senha de administrador.</p>{aviso}"
+            f"<form method='post' action='/admin/login'><label>Usuário</label>"
+            f"<input class='campo' type='text' name='usuario' autocomplete='username' autofocus required>"
+            f"<label style='margin-top:14px'>Senha</label>"
+            f"<input class='campo' type='password' name='senha' autocomplete='current-password' required>"
             f"<button class='btn pri' style='width:100%;margin-top:16px;padding:12px'>Entrar</button></form></div></body></html>")
+    csrf = ctx["csrf"]
     nonce = secrets.token_urlsafe(16)
+    saud = f"Olá, {html.escape(ctx['user'])}" + (" · mestre" if ctx["master"] else "")
+    botoes_mestre = (f"<button class='btn' id='admins'>&#128100; Admins</button>"
+                     f"<button class='btn' id='versao'>&#9650; Versão do app</button>") if ctx["master"] else ""
     corpo = (
         _cabecalho("Licenças — STAKE BOT")
-        + f"<div class='topo'>{_MARCA}<span class='sub'>Painel de licenças</span><span class='esp'></span>"
+        + f"<div class='topo'>{_MARCA}<span class='sub'>{saud}</span><span class='esp'></span>"
           f"<form method='post' action='/admin/sair' style='margin:0'><input type='hidden' name='csrf' value='{html.escape(csrf)}'>"
           f"<button class='btn'>Sair</button></form></div>"
           f"<div class='wrap'><div class='stats' id='stats'></div>"
           f"<div class='barra'><input class='busca' id='busca' placeholder='Buscar por usuário, observação, máquina ou IP...'>"
-          f"<button class='btn' id='versao'>&#9650; Versão do app</button>"
+          f"{botoes_mestre}"
           f"<button class='btn pri' id='nova'>+ Nova licença</button></div>"
           f"<div class='painel'><table><thead><tr><th>Usuário</th><th>Situação</th><th>Validade</th><th>Máquina</th>"
           f"<th>Último acesso</th><th style='text-align:right'>Ações</th></tr></thead><tbody id='linhas'>"
           f"<tr><td colspan='6' class='vazio'>Carregando...</td></tr></tbody></table></div></div>"
           f"<div class='veu' id='veu'><div class='modal' id='modal'></div></div><div id='toasts'></div>"
-          f"<script nonce='{nonce}'>const CSRF={_json.dumps(csrf)};{_SCRIPT}</script></body></html>")
+          f"<script nonce='{nonce}'>const CSRF={_json.dumps(csrf)};const MASTER={_json.dumps(ctx['master'])};const EU={_json.dumps(ctx['user'])};{_SCRIPT}</script></body></html>")
     return _resposta_html(corpo, nonce)
 
 
 @app.get("/admin/api/users")
 def admin_api_users(request: Request):
-    csrf = _admin_sessao(request)
-    if not csrf or not hmac.compare_digest(request.headers.get("x-csrf", ""), csrf):
-        return _erro(401, "nao_autorizado", "Sessão expirada.")
+    ctx, erro = _checa_admin(request)
+    if erro:
+        return erro
     with _db() as con:
-        rows = con.execute("SELECT * FROM users ORDER BY username COLLATE NOCASE").fetchall()
+        donos = {a["id"]: a["username"] for a in con.execute("SELECT id, username FROM admins")}
+        if ctx["master"]:
+            rows = con.execute("SELECT * FROM users ORDER BY username COLLATE NOCASE").fetchall()
+        else:
+            rows = con.execute("SELECT * FROM users WHERE owner_id = ? ORDER BY username COLLATE NOCASE",
+                               (ctx["aid"],)).fetchall()
     agora, hoje = time.time(), _hoje()
     users, st = [], {"total": 0, "ativos": 0, "online": 0, "expirados": 0, "bloqueados": 0}
     for u in rows:
@@ -675,20 +837,21 @@ def admin_api_users(request: Request):
             "hwid_try_at": (datetime.strptime(u["hwid_try_at"], "%Y-%m-%d %H:%M:%S").strftime("%d/%m %H:%M") if u["hwid_try_at"] else None),
             "last_seen": datetime.fromtimestamp(u["last_seen"], FUSO_BR).strftime("%d/%m/%Y %H:%M") if u["last_seen"] else None,
             "last_ip": u["last_ip"], "created_at": (u["created_at"] or "")[:16], "last_login": (u["last_login"] or "")[:16] or None,
+            "owner_id": u["owner_id"], "dono": donos.get(u["owner_id"], "—"),
         })
-    return {"ok": True, "stats": st, "users": users}
+    return {"ok": True, "stats": st, "users": users, "master": ctx["master"], "eu": ctx["user"]}
 
 
 @app.post("/admin/api/acao")
 async def admin_api_acao(request: Request):
-    csrf = _admin_sessao(request)
-    if not csrf or not hmac.compare_digest(request.headers.get("x-csrf", ""), csrf):
-        return _erro(401, "nao_autorizado", "Sessão expirada.")
+    ctx, erro = _checa_admin(request)
+    if erro:
+        return erro
     try:
         dados = _json.loads((await request.body()) or b"{}")
         if not isinstance(dados, dict):
             raise ValueError("Requisição inválida.")
-        return {"ok": True, "mensagem": _executar_acao(dados)}
+        return {"ok": True, "mensagem": _executar_acao(dados, ctx)}
     except (ValueError, TypeError) as e:
         return _erro(400, "dados_invalidos", str(e) or "Dados inválidos.")
 
@@ -697,9 +860,9 @@ async def admin_api_acao(request: Request):
 async def admin_api_release(request: Request, version: str = Form(...),
                             mandatory: str = Form("0"), notes: str = Form(""),
                             file: UploadFile = File(...)):
-    csrf = _admin_sessao(request)
-    if not csrf or not hmac.compare_digest(request.headers.get("x-csrf", ""), csrf):
-        return _erro(401, "nao_autorizado", "Sessão expirada.")
+    ctx, erro = _checa_admin(request, exige_master=True)
+    if erro:
+        return erro
     version = version.strip()
     if not _versao_valida(version):
         return _erro(400, "versao_invalida", "Versão no formato 2.1.0")
@@ -741,9 +904,9 @@ async def admin_api_release(request: Request, version: str = Form(...),
 @app.get("/admin/api/releases")
 def admin_api_releases(request: Request):
     """Lista todas as versões publicadas (para o painel mostrar o que está guardado)."""
-    csrf = _admin_sessao(request)
-    if not csrf or not hmac.compare_digest(request.headers.get("x-csrf", ""), csrf):
-        return _erro(401, "nao_autorizado", "Sessão expirada.")
+    ctx, erro = _checa_admin(request, exige_master=True)
+    if erro:
+        return erro
     with _db() as con:
         rows = con.execute("SELECT * FROM releases ORDER BY id DESC").fetchall()
     rels = [{
@@ -757,9 +920,9 @@ def admin_api_releases(request: Request):
 @app.post("/admin/api/release/remover")
 async def admin_api_release_remover(request: Request):
     """Apaga uma versão publicada (linha no banco + arquivo em releases/)."""
-    csrf = _admin_sessao(request)
-    if not csrf or not hmac.compare_digest(request.headers.get("x-csrf", ""), csrf):
-        return _erro(401, "nao_autorizado", "Sessão expirada.")
+    ctx, erro = _checa_admin(request, exige_master=True)
+    if erro:
+        return erro
     try:
         dados = _json.loads((await request.body()) or b"{}")
         rid = int(dados.get("id"))
@@ -777,19 +940,56 @@ async def admin_api_release_remover(request: Request):
     return {"ok": True, "mensagem": f"Versão {r['version']} removida."}
 
 
+@app.get("/admin/api/admins")
+def admin_api_admins(request: Request):
+    """Lista os admins (só o mestre)."""
+    ctx, erro = _checa_admin(request, exige_master=True)
+    if erro:
+        return erro
+    with _db() as con:
+        rows = con.execute("SELECT * FROM admins ORDER BY is_master DESC, username COLLATE NOCASE").fetchall()
+        cont = {r["owner_id"]: r["n"] for r in con.execute("SELECT owner_id, COUNT(*) n FROM users GROUP BY owner_id")}
+    admins = [{
+        "id": a["id"], "username": a["username"], "master": bool(a["is_master"]), "note": a["note"],
+        "created_at": (a["created_at"] or "")[:16], "last_login": (a["last_login"] or "")[:16] or None,
+        "licencas": cont.get(a["id"], 0),
+    } for a in rows]
+    return {"ok": True, "admins": admins}
+
+
+@app.post("/admin/api/admin")
+async def admin_api_admin(request: Request):
+    """Cria/edita/remove um admin (só o mestre)."""
+    ctx, erro = _checa_admin(request, exige_master=True)
+    if erro:
+        return erro
+    try:
+        dados = _json.loads((await request.body()) or b"{}")
+        if not isinstance(dados, dict):
+            raise ValueError("Requisição inválida.")
+        return {"ok": True, "mensagem": _executar_admin(dados, ctx)}
+    except (ValueError, TypeError) as e:
+        return _erro(400, "dados_invalidos", str(e) or "Dados inválidos.")
+
+
 @app.post("/admin/login")
 async def admin_login(request: Request):
     chave = (_ip(request), "__admin__")
     if _bloqueado(chave):
         return RedirectResponse("/admin?msg=Muitas+tentativas.+Aguarde+alguns+minutos.", status_code=303)
-    senha = (await _form(request)).get("senha", "")
-    if not ADMIN_PASSWORD or not hmac.compare_digest(senha.encode(), ADMIN_PASSWORD.encode()):
+    f = await _form(request)
+    usuario, senha = f.get("usuario", "").strip(), f.get("senha", "")
+    adm = _admin_por_login(usuario, senha)
+    if not adm:
         _registrar_falha(chave)
-        return RedirectResponse("/admin?msg=Senha+incorreta.", status_code=303)
+        return RedirectResponse("/admin?msg=Usu%C3%A1rio+ou+senha+incorretos.", status_code=303)
     _limpar_falhas(chave)
+    with _db() as con:
+        con.execute("UPDATE admins SET last_login = ? WHERE id = ?", (_agora_txt(), adm["id"]))
     tok, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
     with _lock:
-        _admin_sessoes[tok] = (csrf, time.time() + ADMIN_SESSAO_S)
+        _admin_sessoes[tok] = {"csrf": csrf, "exp": time.time() + ADMIN_SESSAO_S,
+                               "aid": adm["id"], "master": bool(adm["is_master"]), "user": adm["username"]}
     resp = RedirectResponse("/admin", status_code=303)
     resp.set_cookie("adm", tok, max_age=ADMIN_SESSAO_S, httponly=True, samesite="strict", secure=COOKIE_SEGURO)
     return resp

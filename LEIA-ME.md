@@ -102,6 +102,7 @@ Como usar (como gestor):
 
 - **Criar um admin:** botão **+ Novo admin**. O painel mostra usuário/senha e o endereço para você enviar à pessoa.
 - **Trocar a senha de um admin / observação:** **Editar** na linha do admin.
+- **Deixar um admin publicar versão do app:** em **Editar**, marque **"Pode publicar versão do app"**. Esse admin passa a ter o botão **Versão do app** no painel dele (continua sem poder criar/remover outros admins). O `operacao` já vem com essa permissão ligada quando é criado na migração; se o seu `operacao` é anterior a esta atualização, marque a opção uma vez.
 - **Excluir um admin:** **Editar → Excluir admin**. As licenças dele voltam automaticamente para o `operacao`/gestor (nada é perdido). Trocar a senha ou excluir **desconecta** o admin na hora.
 
 Gerenciar licenças é feito **entrando como um admin comum** (ex.: `operacao`), onde fica o painel de licenças (criar, renovar, bloquear, liberar máquina, etc.).

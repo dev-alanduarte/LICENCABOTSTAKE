@@ -747,7 +747,7 @@ h('td',{},visto,u.last_ip?h('div',{class:'mudo mono'},u.last_ip):null),
 h('td',{},h('div',{class:'acoes'},h('button',{class:'btn mini',onclick:()=>modalRenovar(u)},'Renovar'),h('button',{class:'btn mini',onclick:()=>modalEditar(u)},'Editar'),
 h('button',{class:'btn mini',disabled:!u.hwid,title:'Liberar para outro computador',onclick:()=>confirmar('Liberar a máquina de '+u.username+'?','A conta poderá ser vinculada a outro computador no próximo login. O computador atual é desconectado.','Liberar máquina',()=>acao({acao:'reset_hwid',uid:u.id}))},'Liberar máquina'),
 u.status==='bloqueado'?h('button',{class:'btn mini',onclick:()=>acao({acao:'desbanir',uid:u.id})},'Desbloquear'):h('button',{class:'btn mini per',onclick:()=>confirmar('Bloquear '+u.username+'?','O bot dessa conta para em até 2 minutos e o login passa a ser recusado.','Bloquear',()=>acao({acao:'banir',uid:u.id}),true)},'Bloquear'))))}))}
-function abrirModal(...kids){$('#modal').replaceChildren(...kids);$('#veu').classList.add('on');const c=$('#modal input');if(c)c.focus()}
+function abrirModal(...kids){$('#modal').replaceChildren(...kids.filter(k=>k!=null));$('#veu').classList.add('on');const c=$('#modal input');if(c)c.focus()}
 function fecharModal(){$('#veu').classList.remove('on')}
 function rodape(...b){return h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),...b)}
 function confirmar(titulo,texto,rotulo,fn,perigo){abrirModal(h('h2',{},titulo),h('p',{},texto),rodape(h('button',{class:'btn '+(perigo?'per':'pri'),onclick:fn},rotulo)))}
@@ -786,6 +786,8 @@ function proxVersao(v){const p=(v||'0').split('.').map(x=>parseInt(x)||0);p[p.le
 function mbFmt(b){return(b/1048576).toFixed(b<10485760?1:0)}
 function modalVersao(){const a=VERS&&VERS.atual;
 const info=a?h('div',{class:'caixa'},'Versão atual publicada:  v'+a.version+(a.mandatory?'  (obrigatória)':'')+'\n'+a.size_mb+' MB  ·  enviada em '+a.created_at+(a.notes?'\n\nNotas: '+a.notes:'')):h('p',{},'Nenhuma versão publicada ainda. Os bots não recebem aviso de atualização até você publicar a primeira.');
+const site=(SITE||location.origin).replace(/^https?:[/][/]/,'');
+const como=h('p',{style:'font-size:13px;color:var(--txt2);margin:10px 0 0'},'Como chega ao cliente: o bot mostra o aviso "Nova versão" e, ao clicar, abre '+site+' no navegador para baixar o arquivo. O link é gerado pelo bot e vale 30 minutos.');
 const file=h('input',{type:'file',class:'oculto',accept:'.exe,.zip'});
 const dIc=h('div',{class:'ic'},'⬆'),dT=h('div',{class:'t'},'Clique ou arraste o arquivo aqui'),dS=h('div',{class:'s'},'.exe do bot (ou .zip)');
 const drop=h('div',{class:'drop'},dIc,dT,dS,file);
@@ -803,8 +805,8 @@ x.onload=async()=>{bt.disabled=false;bt.textContent='Publicar versão';let d={};
 x.onerror=()=>{bt.disabled=false;bt.textContent='Publicar versão';prog.style.display='none';toast('Falha de rede no envio.',true)};x.send(fd)}
 bt.addEventListener('click',enviar);
 const lista=(VERS&&VERS.releases&&VERS.releases.length)?h('div',{},h('label',{},'Histórico de versões ('+VERS.releases.length+')'),h('div',{class:'hist'},...VERS.releases.map(r=>h('div',{class:'histr'},h('span',{class:'v'},'v'+r.version),h('span',{class:'meta'},r.size_mb+' MB · '+r.created_at+(r.mandatory?' · obrigatória':'')),h('span',{class:'esp2'}),h('button',{class:'btn mini per',onclick:()=>removerVersao(r)},'Remover'))))):null;
-abrirModal(h('h2',{},'Versão do aplicativo'),info,h('label',{},'Arquivo do bot'),drop,h('label',{},'Número da versão'),v,h('label',{},'Notas da versão'),nt,
-h('label',{class:'check'},mand,'Atualização obrigatória (o bot não deixa usar a versão antiga)'),prog,lista,h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),bt))}
+abrirModal(h('h2',{},'Versão do aplicativo'),info,como,h('label',{},'Arquivo do bot'),drop,h('label',{},'Número da versão'),v,h('label',{},'Notas da versão'),nt,
+h('label',{class:'check'},mand,'Atualização obrigatória (o bot abre o site de download e fecha; não dá para usar a versão antiga)'),prog,lista,h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),bt))}
 async function carregarAdmins(sil){try{const d=await api('/admin/api/admins');ADMINS=d.admins||[]}catch(e){if(!sil)toast(e.message,true)}}
 function desenharAdmins(){const corpo=$('#linhasAdm');if(!corpo)return;const q=BUSCA.trim().toLowerCase();
 const lista=ADMINS.filter(a=>!q||(a.username+' '+(a.note||'')).toLowerCase().includes(q));
@@ -867,6 +869,11 @@ def _pagina_simples(titulo: str, miolo: str, extra_head: str = "") -> HTMLRespon
                           f"{miolo}</div></body></html>")
 
 
+def _nome_download(r) -> str:
+    """Nome do arquivo que o cliente recebe, com o número da versão."""
+    return f"StakeBot-{r['version']}{os.path.splitext(r['filename'])[1] or '.exe'}"
+
+
 @app.get("/atualizacao", response_class=HTMLResponse)
 def pagina_atualizacao(t: str = ""):
     """Página que o bot abre no navegador do cliente para ele baixar a versão nova."""
@@ -879,6 +886,7 @@ def pagina_atualizacao(t: str = ""):
                                "<p>Abra o bot e clique em <b>Nova versão</b> no topo da tela para abrir um link novo.</p>")
     link = "/atualizacao/baixar?t=" + html.escape(t, quote=True)
     mb = max(1, round(r["size"] / 1048576))
+    arquivo = _nome_download(r)
     notas = (f"<label>O que mudou</label><div class='caixa' style='font-family:inherit;word-break:normal;margin-bottom:18px'>"
              f"{html.escape(r['notes'])}</div>") if r["notes"] else ""
     return _pagina_simples(
@@ -887,8 +895,16 @@ def pagina_atualizacao(t: str = ""):
         f"<p>O download começa sozinho em instantes ({mb} MB).</p>{notas}"
         f"<a class='btn pri' href='{link}' style='display:block;text-align:center;text-decoration:none;padding:12px'>"
         f"Baixar agora</a>"
-        f"<p style='margin:20px 0 0;font-size:13px'>Depois de baixar: feche o bot e abra o arquivo novo no lugar do antigo. "
-        f"Seu login e suas configurações continuam os mesmos.</p>",
+        f"<label style='margin-top:22px'>Como atualizar</label>"
+        f"<ol style='margin:0;padding:14px 16px 14px 36px;background:var(--bg2);border:1px solid var(--borda2);"
+        f"border-radius:11px;line-height:1.75;font-size:14px'>"
+        f"<li>Espere o download terminar.</li>"
+        f"<li>Feche o bot que está aberto.</li>"
+        f"<li><b>Exclua a versão antiga</b> do seu computador.</li>"
+        f"<li>Abra o arquivo novo: <b>{html.escape(arquivo)}</b> (versão {html.escape(r['version'])}).</li>"
+        f"<li>Entre com o mesmo usuário e senha de sempre.</li></ol>"
+        f"<p style='margin:14px 0 0;font-size:13px'>Se o Windows ou o navegador avisar que o arquivo não é comum, "
+        f"escolha <b>Manter</b> / <b>Executar assim mesmo</b>.</p>",
         extra_head=f"<meta http-equiv='refresh' content='2;url={link}'>")
 
 
@@ -901,8 +917,7 @@ def baixar_atualizacao(t: str = ""):
     if not caminho.is_file():
         return _pagina_simples("Atualização — STAKE BOT", "<h1>Arquivo indisponível</h1>"
                                "<p>O arquivo desta versão não está no servidor. Avise o suporte.</p>")
-    ext = os.path.splitext(r["filename"])[1] or ".exe"
-    return FileResponse(str(caminho), filename=f"StakeBot-{r['version']}{ext}", media_type="application/octet-stream",
+    return FileResponse(str(caminho), filename=_nome_download(r), media_type="application/octet-stream",
                         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
@@ -954,7 +969,7 @@ def admin_home(request: Request, msg: str = ""):
     corpo = (_cabecalho("Licenças — STAKE BOT") + miolo
              + "<div class='veu' id='veu'><div class='modal' id='modal'></div></div><div id='toasts'></div>"
              + f"<script nonce='{nonce}'>const CSRF={_json.dumps(csrf)};const MASTER={_json.dumps(ctx['master'])};"
-               f"const VERSAO={_json.dumps(ctx['versao'])};const EU={_json.dumps(ctx['user'])};{_SCRIPT}</script></body></html>")
+               f"const VERSAO={_json.dumps(ctx['versao'])};const EU={_json.dumps(ctx['user'])};const SITE={_json.dumps(ATUALIZACAO_URL)};{_SCRIPT}</script></body></html>")
     return _resposta_html(corpo, nonce)
 
 

@@ -10,6 +10,8 @@ Variáveis de ambiente:
     ADMIN_PASSWORD   senha do painel admin (obrigatória para o painel funcionar)
     LICENCA_DB       caminho do banco SQLite (padrão: licencas.db ao lado deste arquivo)
     LICENCA_HTTPS    "0" só para teste local sem HTTPS (padrão: "1" = cookie só via HTTPS)
+    ATUALIZACAO_URL  endereço do site de download, ex.: https://update.seudominio.com
+                     (vazio = a página de download abre no mesmo endereço da licença)
 """
 from __future__ import annotations
 
@@ -41,6 +43,8 @@ HEARTBEAT_S = 120          # de quanto em quanto tempo o bot deve dar sinal de v
 MAX_FALHAS = 5             # tentativas de senha erradas antes de bloquear
 BLOQUEIO_S = 5 * 60        # tempo de bloqueio após MAX_FALHAS
 ADMIN_SESSAO_S = 8 * 3600
+ATUALIZACAO_URL = (os.environ.get("ATUALIZACAO_URL", "") or "").strip().rstrip("/")
+TICKET_TTL = 30 * 60       # validade do link de download que o bot abre no navegador
 RELEASES_DIR = Path(os.environ.get("LICENCA_RELEASES") or (Path(__file__).resolve().parent / "releases"))
 RELEASES_DIR.mkdir(parents=True, exist_ok=True)
 FUSO_BR = timezone(timedelta(hours=-3))
@@ -92,6 +96,11 @@ def _init_db() -> None:
             mandatory  INTEGER NOT NULL DEFAULT 0,
             notes      TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS download_tickets (
+            ticket_hash TEXT PRIMARY KEY,
+            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            expires_at  REAL NOT NULL
         );
         """)
         con.execute("""
@@ -356,12 +365,48 @@ def api_version(current: str = ""):
             "update": _update_para(current)}
 
 
+def _usuario_da_sessao(token: str) -> int | None:
+    """Id do usuário dono de uma sessão válida do bot (ou None)."""
+    with _db() as con:
+        s = con.execute("SELECT s.user_id, u.banned, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id "
+                        "WHERE s.token_hash = ?", (_hash_token(token),)).fetchone()
+    if not s or s["expires_at"] < time.time() or s["banned"]:
+        return None
+    return s["user_id"]
+
+
+def _ticket_valido(ticket: str) -> bool:
+    if not ticket or len(ticket) > 100:
+        return False
+    with _db() as con:
+        k = con.execute("SELECT k.expires_at, u.banned FROM download_tickets k JOIN users u ON u.id = k.user_id "
+                        "WHERE k.ticket_hash = ?", (_hash_token(ticket),)).fetchone()
+    return bool(k and k["expires_at"] >= time.time() and not k["banned"])
+
+
+@app.post("/api/atualizacao")
+def api_atualizacao(dados: TokenIn):
+    """O bot pede o link da página de download; o cliente baixa a versão nova pelo navegador.
+    O link vale por TICKET_TTL e não carrega o token da sessão."""
+    uid = _usuario_da_sessao(dados.token)
+    if uid is None:
+        return _erro(401, "sessao_invalida", "Faça login para baixar a atualização.")
+    r = _release_atual()
+    if not r:
+        return _erro(404, "sem_release", "Nenhuma versão publicada.")
+    ticket = secrets.token_urlsafe(24)
+    with _db() as con:
+        con.execute("DELETE FROM download_tickets WHERE expires_at < ?", (time.time(),))
+        con.execute("INSERT INTO download_tickets (ticket_hash, user_id, expires_at) VALUES (?, ?, ?)",
+                    (_hash_token(ticket), uid, time.time() + TICKET_TTL))
+    return {"ok": True, "url": f"{ATUALIZACAO_URL}/atualizacao?t={ticket}", "expires_in": TICKET_TTL, "version": r["version"]}
+
+
+# Usado pelos bots antigos (até a 2.1.2), que baixam e se substituem sozinhos.
+# Os novos abrem a página /atualizacao no navegador. Manter enquanto houver bot antigo em uso.
 @app.post("/api/download")
 def api_download(dados: TokenIn):
-    with _db() as con:
-        s = con.execute("SELECT u.banned, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id "
-                        "WHERE s.token_hash = ?", (_hash_token(dados.token),)).fetchone()
-    if not s or s["expires_at"] < time.time() or s["banned"]:
+    if _usuario_da_sessao(dados.token) is None:
         return _erro(401, "sessao_invalida", "Faça login para baixar a atualização.")
     r = _release_atual()
     if not r:
@@ -799,8 +844,8 @@ $('#veu').addEventListener('mousedown',e=>{if(e.target.id==='veu')fecharModal()}
 """
 
 
-def _cabecalho(titulo: str) -> str:
-    return (f"<!doctype html><html lang='pt-br'><head><meta charset='utf-8'>"
+def _cabecalho(titulo: str, extra_head: str = "") -> str:
+    return (f"<!doctype html><html lang='pt-br'><head><meta charset='utf-8'>{extra_head}"
             f"<meta name='viewport' content='width=device-width,initial-scale=1'><title>{html.escape(titulo)}</title>"
             f"<style>{_ESTILO}</style></head><body>")
 
@@ -808,6 +853,57 @@ def _cabecalho(titulo: str) -> str:
 _LOGO_URI = "data:image/png;base64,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"
 _MARCA = (f"<img src='{_LOGO_URI}' alt='Stake' class='logo'>"
           "<span class='selo'>BOT PRO</span>")
+
+
+# ───────────────────────── página de download da atualização ─────────────────────────
+@app.get("/")
+def raiz():
+    # quem digitar só o endereço do site de download cai na página certa
+    return RedirectResponse("/atualizacao", status_code=302)
+
+
+def _pagina_simples(titulo: str, miolo: str, extra_head: str = "") -> HTMLResponse:
+    return _resposta_html(_cabecalho(titulo, extra_head) + f"<div class='login'><img src='{_LOGO_URI}' alt='Stake' class='logo'>"
+                          f"{miolo}</div></body></html>")
+
+
+@app.get("/atualizacao", response_class=HTMLResponse)
+def pagina_atualizacao(t: str = ""):
+    """Página que o bot abre no navegador do cliente para ele baixar a versão nova."""
+    r = _release_atual()
+    if not r:
+        return _pagina_simples("Atualização — STAKE BOT", "<h1>Nenhuma versão publicada</h1>"
+                               "<p>Ainda não há atualização disponível.</p>")
+    if not _ticket_valido(t):
+        return _pagina_simples("Atualização — STAKE BOT", "<h1>Link expirado</h1>"
+                               "<p>Abra o bot e clique em <b>Nova versão</b> no topo da tela para abrir um link novo.</p>")
+    link = "/atualizacao/baixar?t=" + html.escape(t, quote=True)
+    mb = max(1, round(r["size"] / 1048576))
+    notas = (f"<label>O que mudou</label><div class='caixa' style='font-family:inherit;word-break:normal;margin-bottom:18px'>"
+             f"{html.escape(r['notes'])}</div>") if r["notes"] else ""
+    return _pagina_simples(
+        f"Atualização v{r['version']} — STAKE BOT",
+        f"<h1>Nova versão {html.escape(r['version'])}</h1>"
+        f"<p>O download começa sozinho em instantes ({mb} MB).</p>{notas}"
+        f"<a class='btn pri' href='{link}' style='display:block;text-align:center;text-decoration:none;padding:12px'>"
+        f"Baixar agora</a>"
+        f"<p style='margin:20px 0 0;font-size:13px'>Depois de baixar: feche o bot e abra o arquivo novo no lugar do antigo. "
+        f"Seu login e suas configurações continuam os mesmos.</p>",
+        extra_head=f"<meta http-equiv='refresh' content='2;url={link}'>")
+
+
+@app.get("/atualizacao/baixar")
+def baixar_atualizacao(t: str = ""):
+    r = _release_atual()
+    if not r or not _ticket_valido(t):
+        return RedirectResponse("/atualizacao", status_code=303)
+    caminho = RELEASES_DIR / r["filename"]
+    if not caminho.is_file():
+        return _pagina_simples("Atualização — STAKE BOT", "<h1>Arquivo indisponível</h1>"
+                               "<p>O arquivo desta versão não está no servidor. Avise o suporte.</p>")
+    ext = os.path.splitext(r["filename"])[1] or ".exe"
+    return FileResponse(str(caminho), filename=f"StakeBot-{r['version']}{ext}", media_type="application/octet-stream",
+                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/admin", response_class=HTMLResponse)

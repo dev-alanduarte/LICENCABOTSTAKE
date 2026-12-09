@@ -130,7 +130,7 @@ Depois: `sudo nginx -t && sudo systemctl reload nginx`. Sem isso, o envio do `.e
 
 **O que o cliente vê:** ao abrir o bot (ou em até 10 minutos, se ele já estiver aberto) aparece o aviso de nova versão. Se ele clicar em "Baixar atualização", o navegador abre a página `/atualizacao` do servidor e o download começa sozinho; depois é só fechar o bot e abrir o arquivo novo (`StakeBot-2.2.0.exe`) no lugar do antigo. Não existe "Agora não": a outra opção é "Fechar o bot". Quem está na versão antiga não consegue executar; ao clicar em baixar, o bot abre a página e fecha.
 
-O link da página é gerado na hora para quem está logado no bot e vale por 30 minutos. Quem abrir `/atualizacao` sem esse link (ou com ele vencido) vê "Link expirado" e não baixa nada — basta clicar de novo em **Nova versão** no bot.
+A página `/atualizacao` é **pública**: quem tiver o endereço baixa a versão atual, sem login. Você pode mandar esse link direto para um cliente. O bot continua exigindo licença para funcionar.
 
 **Site de download em outro endereço (opcional):** para a página abrir em `https://update.seudominio.com` em vez do endereço da licença:
 

@@ -44,7 +44,6 @@ MAX_FALHAS = 5             # tentativas de senha erradas antes de bloquear
 BLOQUEIO_S = 5 * 60        # tempo de bloqueio após MAX_FALHAS
 ADMIN_SESSAO_S = 8 * 3600
 ATUALIZACAO_URL = (os.environ.get("ATUALIZACAO_URL", "") or "").strip().rstrip("/")
-TICKET_TTL = 30 * 60       # validade do link de download que o bot abre no navegador
 RELEASES_DIR = Path(os.environ.get("LICENCA_RELEASES") or (Path(__file__).resolve().parent / "releases"))
 RELEASES_DIR.mkdir(parents=True, exist_ok=True)
 FUSO_BR = timezone(timedelta(hours=-3))
@@ -96,11 +95,6 @@ def _init_db() -> None:
             mandatory  INTEGER NOT NULL DEFAULT 0,
             notes      TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS download_tickets (
-            ticket_hash TEXT PRIMARY KEY,
-            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            expires_at  REAL NOT NULL
         );
         """)
         con.execute("""
@@ -376,31 +370,14 @@ def _usuario_da_sessao(token: str) -> int | None:
     return s["user_id"]
 
 
-def _ticket_valido(ticket: str) -> bool:
-    if not ticket or len(ticket) > 100:
-        return False
-    with _db() as con:
-        k = con.execute("SELECT k.expires_at, u.banned FROM download_tickets k JOIN users u ON u.id = k.user_id "
-                        "WHERE k.ticket_hash = ?", (_hash_token(ticket),)).fetchone()
-    return bool(k and k["expires_at"] >= time.time() and not k["banned"])
-
-
 @app.post("/api/atualizacao")
-def api_atualizacao(dados: TokenIn):
-    """O bot pede o link da página de download; o cliente baixa a versão nova pelo navegador.
-    O link vale por TICKET_TTL e não carrega o token da sessão."""
-    uid = _usuario_da_sessao(dados.token)
-    if uid is None:
-        return _erro(401, "sessao_invalida", "Faça login para baixar a atualização.")
+def api_atualizacao():
+    """Endereço da página de download, que o bot abre no navegador do cliente.
+    A página é pública: quem tem o link baixa (o bot só funciona com licença)."""
     r = _release_atual()
     if not r:
         return _erro(404, "sem_release", "Nenhuma versão publicada.")
-    ticket = secrets.token_urlsafe(24)
-    with _db() as con:
-        con.execute("DELETE FROM download_tickets WHERE expires_at < ?", (time.time(),))
-        con.execute("INSERT INTO download_tickets (ticket_hash, user_id, expires_at) VALUES (?, ?, ?)",
-                    (_hash_token(ticket), uid, time.time() + TICKET_TTL))
-    return {"ok": True, "url": f"{ATUALIZACAO_URL}/atualizacao?t={ticket}", "expires_in": TICKET_TTL, "version": r["version"]}
+    return {"ok": True, "url": f"{ATUALIZACAO_URL}/atualizacao", "version": r["version"]}
 
 
 # Usado pelos bots antigos (até a 2.1.2), que baixam e se substituem sozinhos.
@@ -788,7 +765,7 @@ function mbFmt(b){return(b/1048576).toFixed(b<10485760?1:0)}
 function modalVersao(){const a=VERS&&VERS.atual;
 const info=a?h('div',{class:'caixa'},'Versão atual publicada:  v'+a.version+'\n'+a.size_mb+' MB  ·  enviada em '+a.created_at+(a.notes?'\n\nNotas: '+a.notes:'')):h('p',{},'Nenhuma versão publicada ainda. Os bots não recebem aviso de atualização até você publicar a primeira.');
 const site=(SITE||location.origin).replace(/^https?:[/][/]/,'');
-const como=h('p',{style:'font-size:13px;color:var(--txt2);margin:10px 0 0'},'Como chega ao cliente: o bot mostra o aviso "Nova versão" e, ao clicar, abre '+site+' no navegador para baixar o arquivo. O link é gerado pelo bot e vale 30 minutos.');
+const como=h('p',{style:'font-size:13px;color:var(--txt2);margin:10px 0 0'},'Como chega ao cliente: o bot mostra o aviso "Nova versão" e, ao clicar, abre '+site+'/atualizacao no navegador para baixar o arquivo. A página é pública: você também pode mandar esse link direto para o cliente.');
 const file=h('input',{type:'file',class:'oculto',accept:'.exe,.rar,.zip'});
 const dIc=h('div',{class:'ic'},'⬆'),dT=h('div',{class:'t'},'Clique ou arraste o arquivo aqui'),dS=h('div',{class:'s'},'.exe, .rar ou .zip do bot');
 const drop=h('div',{class:'drop'},dIc,dT,dS,file);
@@ -876,16 +853,12 @@ def _nome_download(r) -> str:
 
 
 @app.get("/atualizacao", response_class=HTMLResponse)
-def pagina_atualizacao(t: str = ""):
-    """Página que o bot abre no navegador do cliente para ele baixar a versão nova."""
+def pagina_atualizacao():
+    """Página pública de download: o bot abre aqui quando há versão nova."""
     r = _release_atual()
     if not r:
         return _pagina_simples("Atualização — STAKE BOT", "<h1>Nenhuma versão publicada</h1>"
                                "<p>Ainda não há atualização disponível.</p>")
-    if not _ticket_valido(t):
-        return _pagina_simples("Atualização — STAKE BOT", "<h1>Link expirado</h1>"
-                               "<p>Abra o bot e clique em <b>Nova versão</b> no topo da tela para abrir um link novo.</p>")
-    link = "/atualizacao/baixar?t=" + html.escape(t, quote=True)
     mb = max(1, round(r["size"] / 1048576))
     arquivo, versao = html.escape(_nome_download(r)), html.escape(r["version"])
     if arquivo.lower().endswith(".exe"):
@@ -898,34 +871,35 @@ def pagina_atualizacao(t: str = ""):
              f"{html.escape(r['notes'])}</div>") if r["notes"] else ""
     return _pagina_simples(
         f"Atualização v{r['version']} — STAKE BOT",
-        f"<h1>Nova versão {html.escape(r['version'])}</h1>"
-        f"<p>O download começa sozinho em instantes ({mb} MB).</p>{notas}"
-        f"<a class='btn pri' href='{link}' style='display:block;text-align:center;text-decoration:none;padding:12px'>"
-        f"Baixar agora</a>"
+        f"<h1>Versão {versao}</h1>"
+        f"<p>Esta é a versão mais recente do bot ({mb} MB).</p>{notas}"
+        f"<a class='btn pri' href='/atualizacao/baixar' style='display:block;text-align:center;text-decoration:none;padding:12px'>"
+        f"Baixar versão {versao}</a>"
         f"<label style='margin-top:22px'>Como atualizar</label>"
         f"<ol style='margin:0;padding:14px 16px 14px 36px;background:var(--bg2);border:1px solid var(--borda2);"
         f"border-radius:11px;line-height:1.75;font-size:14px'>"
-        f"<li>Espere o download terminar.</li>"
+        f"<li>Clique em <b>Baixar</b> e espere o download terminar.</li>"
         f"<li>Feche o bot que está aberto.</li>"
         f"<li><b>Exclua a versão antiga</b> do seu computador.</li>"
         f"{passo_abrir}"
         f"<li>Entre com o mesmo usuário e senha de sempre.</li></ol>"
         f"<p style='margin:14px 0 0;font-size:13px'>Se o Windows ou o navegador avisar que o arquivo não é comum, "
         f"escolha <b>Manter</b> / <b>Executar assim mesmo</b>.</p>",
-        extra_head=f"<meta http-equiv='refresh' content='2;url={link}'>")
+        extra_head="<meta name='robots' content='noindex,nofollow'>")
 
 
 @app.get("/atualizacao/baixar")
-def baixar_atualizacao(t: str = ""):
+def baixar_atualizacao():
     r = _release_atual()
-    if not r or not _ticket_valido(t):
+    if not r:
         return RedirectResponse("/atualizacao", status_code=303)
     caminho = RELEASES_DIR / r["filename"]
     if not caminho.is_file():
         return _pagina_simples("Atualização — STAKE BOT", "<h1>Arquivo indisponível</h1>"
                                "<p>O arquivo desta versão não está no servidor. Avise o suporte.</p>")
     return FileResponse(str(caminho), filename=_nome_download(r), media_type="application/octet-stream",
-                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                                 "X-Robots-Tag": "noindex"})
 
 
 @app.get("/admin", response_class=HTMLResponse)

@@ -126,9 +126,9 @@ O servidor também distribui as versões novas do bot, para você não precisar 
 
 Depois: `sudo nginx -t && sudo systemctl reload nginx`. Sem isso, o envio do `.exe` pelo painel falha (o nginx só aceita 1 MB por padrão).
 
-**Para publicar uma versão:** no painel, clique em **Versão do app**, escolha o arquivo (`.exe`, `.rar` ou `.zip`), informe o número (ex.: `2.2.0`, sempre maior que o atual) e, se quiser, as notas. **Toda versão publicada é obrigatória.** Se uma versão sair com problema, use **Remover** no histórico: os clientes voltam a poder usar a que já têm.
+**Para publicar uma versão:** no painel, clique em **Versão do app**, escolha o arquivo (`.exe`, `.rar` ou `.zip`), informe o número (ex.: `2.2.0`, sempre maior que o atual) e, se quiser, as notas. A atualização é **só um aviso**: o bot não trava quem continua na versão antiga. O número informado tem que ser **igual** ao `APP_VERSION` do arquivo enviado, senão o bot novo continua se achando desatualizado.
 
-**O que o cliente vê:** ao abrir o bot (ou em até 10 minutos, se ele já estiver aberto) aparece o aviso de nova versão. Se ele clicar em "Baixar atualização", o navegador abre a página `/atualizacao` do servidor e o download começa sozinho; depois é só fechar o bot e abrir o arquivo novo (`StakeBot-2.2.0.exe`) no lugar do antigo. Não existe "Agora não": a outra opção é "Fechar o bot". Quem está na versão antiga não consegue executar; ao clicar em baixar, o bot abre a página e fecha.
+**O que o cliente vê:** ao abrir o bot (ou em até 10 minutos, se ele já estiver aberto) aparece o aviso de nova versão. Se ele clicar em "Baixar atualização", o navegador abre a página `/atualizacao` do servidor e o download começa sozinho; depois é só fechar o bot e abrir o arquivo novo (`StakeBot-2.2.0.exe`) no lugar do antigo. Se clicar em "Agora não", o bot segue funcionando normalmente e o aviso amarelo fica no topo da tela.
 
 A página `/atualizacao` é **pública**: quem tiver o endereço baixa a versão atual, sem login. Você pode mandar esse link direto para um cliente. O bot continua exigindo licença para funcionar.
 

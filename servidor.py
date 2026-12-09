@@ -196,8 +196,8 @@ def _update_para(versao_cliente: str) -> dict | None:
         return None
     if _versao_tupla(r["version"]) <= _versao_tupla(versao_cliente or "0"):
         return None
-    # Toda atualização é obrigatória: quem está na versão antiga não usa o bot até baixar a nova.
-    return {"version": r["version"], "mandatory": True, "notes": r["notes"],
+    # A atualização é só um aviso: o bot não trava quem continua na versão antiga.
+    return {"version": r["version"], "mandatory": False, "notes": r["notes"],
             "size": r["size"], "sha256": r["sha256"], "url": "/api/download"}
 
 
@@ -355,7 +355,7 @@ def api_version(current: str = ""):
     r = _release_atual()
     if not r:
         return {"ok": True, "version": None}
-    return {"ok": True, "version": r["version"], "mandatory": True,
+    return {"ok": True, "version": r["version"], "mandatory": False,
             "notes": r["notes"], "size": r["size"], "sha256": r["sha256"], "url": "/api/download",
             "update": _update_para(current)}
 
@@ -776,7 +776,7 @@ drop.addEventListener('drop',e=>{e.preventDefault();drop.classList.remove('over'
 const v=h('input',{class:'campo',placeholder:a?('maior que v'+a.version+' — ex.: '+proxVersao(a.version)):'ex.: 2.2.0'}),nt=h('input',{class:'campo',placeholder:'o que mudou nesta versão (opcional)',maxlength:500});
 const pbar=h('i',{}),pEst=h('span',{},'Enviando...'),pMb=h('span',{}),prog=h('div',{class:'progwrap'},h('div',{class:'lbl'},pEst,pMb),h('div',{class:'prog on'},pbar)),bt=h('button',{class:'btn pri'},'Publicar versão');
 function enviar(){const f=file.files[0];if(!f)return toast('Escolha o arquivo do bot (.exe, .rar ou .zip).',true);if(!/^\d+(\.\d+){0,3}$/.test(v.value.trim()))return toast('Versão no formato 2.2.0',true);
-const fd=new FormData();fd.append('file',f);fd.append('version',v.value.trim());fd.append('notes',nt.value);fd.append('mandatory','1');
+const fd=new FormData();fd.append('file',f);fd.append('version',v.value.trim());fd.append('notes',nt.value);fd.append('mandatory','0');
 bt.disabled=true;bt.textContent='Enviando...';prog.style.display='block';const tot=f.size;const x=new XMLHttpRequest();x.open('POST','/admin/api/release');x.setRequestHeader('X-CSRF',CSRF);
 x.upload.onprogress=e=>{const p=e.lengthComputable&&e.total?e.loaded/e.total:(tot?e.loaded/tot:0);const pc=Math.min(100,Math.round(p*100));pbar.style.width=pc+'%';pEst.textContent=pc>=100?'Processando no servidor...':'Enviando...  '+pc+'%';pMb.textContent=mbFmt(e.loaded)+' / '+mbFmt(tot)+' MB'};
 x.onload=async()=>{bt.disabled=false;bt.textContent='Publicar versão';let d={};try{d=JSON.parse(x.responseText)}catch(e){}if(x.status<300&&d.ok!==false){toast(d.mensagem||'Publicado.');await carregarVersao();modalVersao();carregar()}else{prog.style.display='none';console.error('upload falhou',x.status,x.responseText);var dica=x.status===413?' O arquivo passou do limite do servidor — ajuste client_max_body_size no nginx.':(x.status===0||x.status===502||x.status===504)?' Conexao caiu/tempo esgotado no servidor (arquivo grande). Veja o log do nginx.':' Veja o log do nginx.';toast(d.mensagem||('Falha ao enviar (HTTP '+x.status+').'+dica),true)}};
@@ -784,7 +784,7 @@ x.onerror=()=>{bt.disabled=false;bt.textContent='Publicar versão';prog.style.di
 bt.addEventListener('click',enviar);
 const lista=(VERS&&VERS.releases&&VERS.releases.length)?h('div',{},h('label',{},'Histórico de versões ('+VERS.releases.length+')'),h('div',{class:'hist'},...VERS.releases.map(r=>h('div',{class:'histr'},h('span',{class:'v'},'v'+r.version),h('span',{class:'meta'},r.size_mb+' MB · '+r.created_at),h('span',{class:'esp2'}),h('button',{class:'btn mini per',onclick:()=>removerVersao(r)},'Remover'))))):null;
 abrirModal(h('h2',{},'Versão do aplicativo'),info,como,h('label',{},'Arquivo do bot'),drop,h('label',{},'Número da versão'),v,h('label',{},'Notas da versão'),nt,
-h('p',{style:'font-size:13px;color:var(--txt2);margin:14px 0 0'},'Toda versão é obrigatória: quem estiver na versão antiga não consegue usar o bot até baixar a nova.'),prog,lista,h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),bt))}
+h('p',{style:'font-size:13px;color:var(--txt2);margin:14px 0 0'},'A atualização é só um aviso: o cliente vê que existe versão nova, mas o bot não trava na antiga.'),prog,lista,h('div',{class:'rodape'},h('button',{class:'btn',onclick:fecharModal},'Cancelar'),bt))}
 async function carregarAdmins(sil){try{const d=await api('/admin/api/admins');ADMINS=d.admins||[]}catch(e){if(!sil)toast(e.message,true)}}
 function desenharAdmins(){const corpo=$('#linhasAdm');if(!corpo)return;const q=BUSCA.trim().toLowerCase();
 const lista=ADMINS.filter(a=>!q||(a.username+' '+(a.note||'')).toLowerCase().includes(q));
@@ -1046,7 +1046,7 @@ async def admin_api_release(request: Request, version: str = Form(...),
     with _db() as con:
         con.execute("INSERT INTO releases (version, filename, orig_name, sha256, size, mandatory, notes, created_at) "
                     "VALUES (?,?,?,?,?,?,?,?)",
-                    (version, filename, orig, sha.hexdigest(), tam, 1,
+                    (version, filename, orig, sha.hexdigest(), tam, 0,
                      notes.strip()[:500], _agora_txt()))
     return {"ok": True, "mensagem": f"Versão {version} publicada ({tam // 1048576} MB)."}
 
@@ -1061,7 +1061,7 @@ def admin_api_releases(request: Request):
         rows = con.execute("SELECT * FROM releases ORDER BY id DESC").fetchall()
     rels = [{
         "id": r["id"], "version": r["version"], "size": r["size"],
-        "size_mb": round(r["size"] / 1048576, 1), "mandatory": True,
+        "size_mb": round(r["size"] / 1048576, 1), "mandatory": False,
         "notes": r["notes"], "orig_name": r["orig_name"], "created_at": (r["created_at"] or "")[:16],
     } for r in rows]
     return {"ok": True, "releases": rels, "atual": rels[0] if rels else None}
